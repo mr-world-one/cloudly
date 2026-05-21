@@ -1,0 +1,384 @@
+﻿(function () {
+    'use strict';
+
+    const STORAGE_KEY = 'lang';
+
+    const dict = {
+        en: {
+            langToggle: 'UKR',
+            providerLabel: 'Provider',
+            addDrive: 'Add drive',
+            removeLast: 'Remove last',
+            upload: 'Upload',
+            duplicates: 'Duplicates',
+            drivesTitle: 'Drives',
+            itemsTitle: 'Items',
+            nameColumn: 'Name',
+            typeColumn: 'Type',
+            modifiedColumn: 'Modified',
+            sizeColumn: 'Size',
+            navBackTitle: 'Back',
+            navForwardTitle: 'Forward',
+            searchPlaceholder: 'Search in folder...',
+            allDrives: 'All drives',
+            connected: 'Connected',
+            notConnected: 'Not connected',
+            connect: 'Connect',
+            disconnect: 'Disconnect',
+            cancel: 'Cancel',
+            ok: 'OK',
+            apply: 'Apply',
+            order: 'Order',
+            ascending: 'Ascending',
+            descending: 'Descending',
+            loading: 'Loading...',
+            ready: 'Ready',
+            error: 'Error',
+            apiUnavailable: 'API unavailable',
+            drivesLoaded: 'Drives loaded',
+            empty: 'Empty',
+            noMatches: 'No matches',
+            remove: 'Remove',
+            driveAliasTitle: 'Drive alias (empty = default)',
+            notEnoughSpace: 'Not enough space on this drive. Use distributed upload?',
+            notEnoughSpaceAnywhere: 'Not enough space across all drives for this file.',
+            notEnoughSpaceWithReplica: 'Not enough space on this drive. Upload distributed with replica (fault-tolerant)?',
+            notEnoughSpaceNoReplica: 'Not enough space on this drive. Upload distributed without replica (no fault tolerance)?',
+            distributedUploadChoice: 'Not enough space on this drive.\nChoose distributed upload mode:\n  1 — Without replica (less space, no fault tolerance)\n  2 — With replica (2× space, fault-tolerant)\nEnter 1 or 2:',
+            uploadingDistributed: 'Uploading (distributed)...',
+            canceled: 'Canceled',
+            uploadFailed: 'Upload failed',
+            selectFile: 'Select a file...',
+            selectDriveFirst: 'Select a drive first',
+            selectSpecificDrive: 'Select a specific drive (not All drives)',
+
+            brandSubtitle: 'Multi-cloud file browser',
+
+            // common bits
+            root: 'Root',
+            free: 'free',
+            here: 'here',
+
+            // auth
+            authCompleted: 'Authentication completed',
+
+            // rename op
+            renaming: 'Renaming...',
+
+            // === Added: dialogs/menus/operations ===
+            downloading: 'Downloading...',
+            download: 'Download',
+            downloadFolder: 'Download folder (.zip)',
+            downloadFailed: 'Download failed',
+            preparingZip: 'Preparing .zip...',
+            folderZipInfo: 'Folder "{0}" will be downloaded as a .zip file. Continue?',
+            opening: 'Opening...',
+            openingBrowser: 'Opening browser...',
+            disconnecting: 'Disconnecting...',
+            uploading: 'Uploading...',
+            preparingDrag: 'Preparing drag...',
+            cancelRequested: 'Cancel requested',
+
+            // Context menu
+            uploadFile: 'Upload file...',
+            copyName: 'Copy name',
+            copyNames: 'Copy names',
+            copyLink: 'Copy link',
+            rename: 'Rename',
+            delete: 'Delete',
+
+            // Rename + validation
+            newNameTitle: 'New name',
+            renameFailed: 'Rename failed',
+            renameSingleOnly: 'Select a single item to rename',
+            unsupportedItem: 'Unsupported item',
+            noDriveSelected: 'No drive selected',
+
+            // Delete
+            deleting: 'Deleting...',
+            deleteFailed: 'Delete failed',
+            confirmDelete: 'Delete "{0}"?',
+            confirmDeleteDistributed: 'Delete distributed file "{0}" (all parts)?',
+
+            // Duplicates
+            duplicatesTitle: 'Duplicates',
+            duplicatesHint: 'Review possible duplicates. You can delete copies leaving at least one.',
+            noDuplicates: 'No duplicates found',
+            duplicatesFailed: 'Duplicate scan failed',
+            duplicatesScanTitle: 'Find duplicates',
+            duplicatesScanMsg: 'Choose scan mode:',
+            scanQuick: 'Quick (name + size)',
+            scanDeep: 'Deep (hash; slower)',
+            scanningDuplicates: 'Scanning duplicates...',
+            scanningDeep: 'Deep scan...',
+            modeLabel: 'Mode: {0}',
+            deleteThisCopy: 'Delete this copy',
+            keepOneCopy: 'You must keep at least one copy',
+            deleteConfirm: 'Delete this copy?\nDisk: {0}\nPath: {1}',
+            close: 'Close',
+
+            // Misc UI strings still present in DOM/attributes
+            uiReady: 'UI ready',
+            working: 'Working...',
+            transfer: 'Transfer',
+            select: 'Select',
+            expandDrives: 'Expand drives',
+            collapseDrives: 'Collapse drives',
+            switchLanguage: 'Switch language',
+            uploadToSelectedDrive: 'Upload to selected drive',
+            findDuplicatesAcrossDrives: 'Find duplicate files across drives',
+
+            // Errors
+            providerNotConnected: 'Provider is not connected',
+
+            // item types
+            type_file: 'File',
+            type_folder: 'Folder',
+            type_disk: 'Drive',
+
+            // progress/scan
+            scan_scanningFiles: 'Scanning files',
+            scan_scanningFilesN: 'Scanning files ({0}/{1})',
+            scan_findingCandidates: 'Finding candidates',
+            scan_hashing: 'Hashing {0}',
+
+            // transfer
+            downloaded: 'Downloaded',
+            uploaded: 'Uploaded',
+            uploadedDistributed: 'Uploaded (distributed)',
+            zipping: 'Zipping',
+            adding: 'Adding',
+            saved: 'Saved',
+            reconstructing: 'Reconstructing',
+            reconstructingChunk: 'Reconstructing {0} (chunk {1})',
+        },
+        uk: {
+            langToggle: 'ENG',
+            providerLabel: 'Провайдер',
+            addDrive: 'Додати диск',
+            removeLast: 'Видалити останній',
+            upload: 'Завантажити',
+            duplicates: 'Дублікати',
+            drivesTitle: 'Диски',
+            itemsTitle: 'Файли',
+            nameColumn: 'Назва',
+            typeColumn: 'Тип',
+            modifiedColumn: 'Змінено',
+            sizeColumn: 'Розмір',
+            navBackTitle: 'Назад',
+            navForwardTitle: 'Вперед',
+            searchPlaceholder: 'Пошук у папці...',
+            allDrives: 'Всі диски',
+            connected: 'Підключено',
+            notConnected: 'Не підключено',
+            connect: 'Підключити',
+            disconnect: 'Відключити',
+            cancel: 'Скасувати',
+            ok: 'Гаразд',
+            apply: 'Застосувати',
+            order: 'Порядок',
+            ascending: 'За зростанням',
+            descending: 'За спаданням',
+            loading: 'Завантаження...',
+            ready: 'Готово',
+            error: 'Помилка',
+            apiUnavailable: 'API недоступний',
+            drivesLoaded: 'Диски завантажено',
+            empty: 'Порожньо',
+            noMatches: 'Збігів не знайдено',
+            remove: 'Видалити',
+            driveAliasTitle: 'Псевдонім диска (порожньо = за замовчуванням)',
+            notEnoughSpace: 'На цьому диску недостатньо місця. Використати розподілене завантаження?',
+            notEnoughSpaceAnywhere: 'Недостатньо місця на всіх дисках для цього файлу.',
+            notEnoughSpaceWithReplica: 'На цьому диску недостатньо місця. Завантажити розподілено з реплікою (відмовостійко)?',
+            notEnoughSpaceNoReplica: 'На цьому диску недостатньо місця. Завантажити розподілено без репліки (без відмовостійкості)?',
+            distributedUploadChoice: 'На цьому диску недостатньо місця.\nОберіть режим розподіленого завантаження:\n  1 — Без репліки (менше місця, без відмовостійкості)\n  2 — З реплікою (2× місця, відмовостійкий)\nВведіть 1 або 2:',
+            uploadingDistributed: 'Завантаження (розподілене)...',
+            canceled: 'Скасовано',
+            uploadFailed: 'Не вдалося завантажити',
+            selectFile: 'Оберіть файл...',
+            selectDriveFirst: 'Спочатку оберіть диск',
+            selectSpecificDrive: 'Оберіть конкретний диск (не “Всі диски”)',
+
+            brandSubtitle: 'Файловий менеджер для кількох хмар',
+
+            // common bits
+            root: 'Корінь',
+            free: 'вільно',
+            here: 'тут',
+
+            // auth
+            authCompleted: 'Автентифікацію завершено',
+
+            // rename op
+            renaming: 'Перейменування...',
+
+            // === Added: dialogs/menus/operations ===
+            downloading: 'Завантаження...',
+            download: 'Завантажити',
+            downloadFolder: 'Завантажити папку (.zip)',
+            downloadFailed: 'Не вдалося завантажити',
+            preparingZip: 'Підготовка .zip...',
+            folderZipInfo: 'Папку «{0}» буде завантажено як .zip файл. Продовжити?',
+            opening: 'Відкриття...',
+            openingBrowser: 'Відкриття браузера...',
+            disconnecting: 'Відключення...',
+            uploading: 'Завантаження...',
+            preparingDrag: 'Підготовка перетягування...',
+            cancelRequested: 'Запит на скасування надіслано',
+
+            // Context menu
+            uploadFile: 'Завантажити файл...',
+            copyName: 'Копіювати назву',
+            copyNames: 'Копіювати назви',
+            copyLink: 'Копіювати посилання',
+            rename: 'Перейменувати',
+            delete: 'Видалити',
+
+            // Rename + validation
+            newNameTitle: 'Нова назва',
+            renameFailed: 'Не вдалося перейменувати',
+            renameSingleOnly: 'Для перейменування оберіть один елемент',
+            unsupportedItem: 'Непідтримуваний елемент',
+            noDriveSelected: 'Диск не обрано',
+
+            // Delete
+            deleting: 'Видалення...',
+            deleteFailed: 'Не вдалося видалити',
+            confirmDelete: 'Видалити «{0}»?',
+            confirmDeleteDistributed: 'Видалити розподілений файл «{0}» (усі частини)?',
+
+            // Duplicates
+            duplicatesTitle: 'Дублікати',
+            duplicatesHint: 'Перевірте можливі дублікати. Можна видаляти копії, залишаючи щонайменше одну.',
+            noDuplicates: 'Дублікатів не знайдено',
+            duplicatesFailed: 'Не вдалося виконати пошук дублікатів',
+            duplicatesScanTitle: 'Пошук дублікатів',
+            duplicatesScanMsg: 'Оберіть режим сканування:',
+            scanQuick: 'Швидко (назва + розмір)',
+            scanDeep: 'Глибоко (хеш; повільніше)',
+            scanningDuplicates: 'Пошук дублікатів...',
+            scanningDeep: 'Глибоке сканування...',
+            modeLabel: 'Режим: {0}',
+            deleteThisCopy: 'Видалити цю копію',
+            keepOneCopy: 'Потрібно залишити щонайменше одну копію',
+            deleteConfirm: 'Видалити цю копію?\nДиск: {0}\nШлях: {1}',
+            close: 'Закрити',
+
+            // Misc UI strings still present in DOM/attributes
+            uiReady: 'Інтерфейс готовий',
+            working: 'Виконується...',
+            transfer: 'Передача',
+            select: 'Вибір',
+            expandDrives: 'Розгорнути диски',
+            collapseDrives: 'Згорнути диски',
+            switchLanguage: 'Змінити мову',
+            uploadToSelectedDrive: 'Завантажити на обраний диск',
+            findDuplicatesAcrossDrives: 'Знайти дублікати файлів серед дисків',
+
+            // Errors
+            providerNotConnected: 'Провайдер не підключено',
+
+            // item types
+            type_file: 'Файл',
+            type_folder: 'Папка',
+            type_disk: 'Диск',
+
+            // progress/scan
+            scan_scanningFiles: 'Сканування файлів',
+            scan_scanningFilesN: 'Сканування файлів ({0}/{1})',
+            scan_findingCandidates: 'Пошук кандидатів',
+            scan_hashing: 'Обчислення хеша: {0}',
+
+            // transfer
+            downloaded: 'Завантажено',
+            uploaded: 'Завантажено',
+            uploadedDistributed: 'Завантажено (розподілене)',
+            zipping: 'Архівація',
+            adding: 'Додавання',
+            saved: 'Збережено',
+            reconstructing: 'Відновлення',
+            reconstructingChunk: 'Відновлення {0} (частина {1})',
+        }
+    };
+
+    function fmt(s, args) {
+        return String(s).replace(/\{(\d+)\}/g, (_, i) => {
+            const idx = Number(i);
+            return (Number.isFinite(idx) && args && idx < args.length) ? String(args[idx]) : '';
+        });
+    }
+
+    function getLang() {
+        try { return localStorage.getItem(STORAGE_KEY) || 'en'; } catch { return 'en'; }
+    }
+
+    function setLang(lang) {
+        try { localStorage.setItem(STORAGE_KEY, lang); } catch { /* ignore */ }
+        document.documentElement.setAttribute('lang', lang === 'uk' ? 'uk' : 'en');
+    }
+
+    function t(key, ...args) {
+        const lang = getLang();
+        const pack = dict[lang] || dict.en;
+        const val = pack[key] ?? dict.en[key] ?? key;
+        return fmt(val, args);
+    }
+
+    // Translate raw strings if they are known dictionary values/keys.
+    // This helps when legacy code passes an English literal.
+    function tAny(input, ...args) {
+        const s = String(input ?? '');
+        // If caller passes a key
+        if (dict.en[s] || (dict.uk && dict.uk[s])) return t(s, ...args);
+        // If caller passes an English value, map it back to key
+        const enPack = dict.en;
+        for (const k of Object.keys(enPack)) {
+            if (enPack[k] === s) return t(k, ...args);
+        }
+        // fallback: as-is
+        return fmt(s, args);
+    }
+
+    function alertI18n(message, ...args) {
+        return window.alert(tAny(message, ...args));
+    }
+
+    function confirmI18n(message, ...args) {
+        return window.confirm(tAny(message, ...args));
+    }
+
+    function promptI18n(message, defaultValue = '') {
+        return window.prompt(tAny(message), defaultValue);
+    }
+
+    function applyI18nToDom(root = document) {
+        root.querySelectorAll('[data-i18n]').forEach((el) => {
+            const key = el.getAttribute('data-i18n');
+            if (!key) return;
+            el.textContent = t(key);
+        });
+        root.querySelectorAll('[data-i18n-title]').forEach((el) => {
+            const key = el.getAttribute('data-i18n-title');
+            if (!key) return;
+            el.setAttribute('title', t(key));
+        });
+        root.querySelectorAll('[data-i18n-placeholder]').forEach((el) => {
+            const key = el.getAttribute('data-i18n-placeholder');
+            if (!key) return;
+            el.setAttribute('placeholder', t(key));
+        });
+
+        const btn = document.getElementById('btn-lang');
+        if (btn) btn.textContent = t('langToggle');
+    }
+
+    // init early
+    setLang(getLang());
+    window.i18n = { t, tAny, getLang, setLang, applyI18nToDom, alert: alertI18n, confirm: confirmI18n, prompt: promptI18n };
+
+    // apply once DOM is ready
+    document.addEventListener('DOMContentLoaded', () => {
+        applyI18nToDom();
+    });
+})();

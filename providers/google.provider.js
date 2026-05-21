@@ -1,0 +1,461 @@
+const { CloudProvider } = require('./cloud-provider.js');
+const { OAuth2Client } = require('google-auth-library');
+const { google } = require('googleapis');
+const { TokenStore } = require('../services/token-store.js');
+const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
+
+const GOOGLE_EXPORT_MAP = {
+    'application/vnd.google-apps.document': [
+        { mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', ext: '.docx' },
+        { mimeType: 'application/pdf', ext: '.pdf' }
+    ],
+    'application/vnd.google-apps.spreadsheet': [
+        { mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', ext: '.xlsx' },
+        { mimeType: 'application/pdf', ext: '.pdf' }
+    ],
+    'application/vnd.google-apps.presentation': [
+        { mimeType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', ext: '.pptx' },
+        { mimeType: 'application/pdf', ext: '.pdf' }
+    ],
+    'application/vnd.google-apps.drawing': [
+        { mimeType: 'image/png', ext: '.png' },
+        { mimeType: 'application/pdf', ext: '.pdf' }
+    ]
+};
+
+function pickExport(mimeType) {
+    const list = GOOGLE_EXPORT_MAP[mimeType];
+    if (!Array.isArray(list) || list.length === 0) return null;
+    return list[0];
+}
+
+function ensureExt(name, ext) {
+    if (!ext) return name;
+    if (!name) return `export${ext}`;
+    return name.toLowerCase().endsWith(ext) ? name : `${name}${ext}`;
+}
+
+function isInsufficientPermissions(err) {
+    const msg = err && err.message ? String(err.message) : '';
+    const reason = err && err.errors && err.errors[0] && err.errors[0].reason;
+    return msg.includes('Insufficient Permission') || reason === 'insufficientPermissions';
+}
+
+function isInvalidGrant(err) {
+    const msg = err && err.message ? String(err.message).toLowerCase() : '';
+    const respData = err && err.response && err.response.data;
+    const errorCode = respData && respData.error;
+    return msg.includes('invalid_grant') || errorCode === 'invalid_grant';
+}
+
+class GoogleProvider extends CloudProvider {
+    constructor(options = {}) {
+        super('google', 'Google Drive', options);
+
+        this.tokenStore = new TokenStore();
+
+        // accountKey identifies a specific connected account instance (e.g., google-1, google-2)
+        this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
+
+        // bind OAuth flow to this disk via state
+        this._oauthState = this.accountKey ? `cloudly:${this.accountKey}:${Math.random().toString(16).slice(2)}` : null;
+
+        this.clientId = resolveOAuthValue('google', 'clientId', 'GOOGLE_CLIENT_ID');
+        this.clientSecret = resolveOAuthValue('google', 'clientSecret', 'GOOGLE_CLIENT_SECRET');
+        this.redirectUri = resolveOAuthValue('google', 'redirectUri', 'GOOGLE_REDIRECT_URI');
+
+        const cfgScopes = (getOAuthConfig('google') || {}).scopes;
+        const rawScopes = process.env.GOOGLE_SCOPES || (Array.isArray(cfgScopes) ? cfgScopes.join(',') : cfgScopes);
+
+        this.scopes = (rawScopes || 'https://www.googleapis.com/auth/drive.metadata.readonly')
+            .toString()
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean);
+
+        this.oauth2 = new OAuth2Client({
+            clientId: this.clientId,
+            clientSecret: this.clientSecret,
+            redirectUri: this.redirectUri
+        });
+    }
+
+    _ensureConfigured() {
+        if (!this.clientId || !this.clientSecret || !this.redirectUri) {
+            throw new Error('Google OAuth is not configured (GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET/GOOGLE_REDIRECT_URI)');
+        }
+    }
+
+    _ensureConnected() {
+        const token = this.tokenStore.read(this.id, this.accountKey);
+        if (!token) {
+            const err = new Error('Google Drive is not connected. Click Connect first.');
+            err.code = 'NOT_CONNECTED';
+            throw err;
+        }
+
+        this.oauth2.setCredentials(token);
+        return token;
+    }
+
+    _handleAuthError(err) {
+        // якщо токен застар≥в/в≥дкликано Ч видал€Їмо ≥ кидаЇмо зрозум≥лу помилку
+        if (isInvalidGrant(err)) {
+            console.warn('[GoogleProvider] Token expired or revoked, clearing stored token');
+            this.tokenStore.delete(this.id, this.accountKey);
+            const newErr = new Error('Session expired. Please reconnect Google Drive.');
+            newErr.code = 'NOT_CONNECTED';
+            throw newErr;
+        }
+        throw err;
+    }
+
+    _drive() {
+        return google.drive({ version: 'v3', auth: this.oauth2 });
+    }
+
+    async getQuota() {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        try {
+            const drive = this._drive();
+            const res = await drive.about.get({ fields: 'storageQuota' });
+            const q = res.data.storageQuota || {};
+            const total = q.limit ? Number(q.limit) : undefined;
+            const used = q.usage ? Number(q.usage) : undefined;
+            const remaining = (typeof total === 'number' && typeof used === 'number') ? Math.max(0, total - used) : undefined;
+            return { total, used, remaining };
+        } catch (err) {
+            this._handleAuthError(err);
+        }
+    }
+
+    async listFiles(folderId = 'root', options = {}) {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        try {
+            const drive = this._drive();
+
+            const pageSize = Number(options.pageSize || 50);
+            const pageToken = options.pageToken || undefined;
+            const q = `'${folderId}' in parents and trashed = false`;
+
+            const res = await drive.files.list({
+                q,
+                pageSize,
+                pageToken,
+                fields: 'nextPageToken, files(id,name,mimeType,modifiedTime,size,webViewLink)'
+            });
+
+            const files = (res.data.files || []).map(f => {
+                const isFolder = f.mimeType === 'application/vnd.google-apps.folder';
+                return {
+                    id: f.id,
+                    name: f.name,
+                    type: isFolder ? 'folder' : 'file',
+                    provider: this.id,
+                    mimeType: f.mimeType,
+                    modifiedTime: f.modifiedTime,
+                    size: f.size ? Number(f.size) : undefined,
+                    webViewLink: f.webViewLink
+                };
+            });
+
+            return {
+                items: files,
+                nextPageToken: res.data.nextPageToken || null
+            };
+        } catch (err) {
+            this._handleAuthError(err);
+        }
+    }
+
+    async download(fileId) {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        try {
+            const drive = this._drive();
+
+            // Get metadata first to decide between download vs export
+            const metaRes = await drive.files.get({
+                fileId,
+                fields: 'id,name,mimeType'
+            });
+
+            const name = metaRes.data.name;
+            const mimeType = metaRes.data.mimeType || 'application/octet-stream';
+
+            // Google Docs Editors files are not downloadable with alt=media; must export
+            if (mimeType && mimeType.startsWith('application/vnd.google-apps.')) {
+                const exp = pickExport(mimeType) || { mimeType: 'application/pdf', ext: '.pdf' };
+
+                try {
+                    const exportRes = await drive.files.export(
+                        { fileId, mimeType: exp.mimeType },
+                        { responseType: 'arraybuffer' }
+                    );
+
+                    const buffer = Buffer.from(exportRes.data);
+                    const base64 = buffer.toString('base64');
+                    return {
+                        name: ensureExt(name, exp.ext),
+                        mimeType: exp.mimeType,
+                        base64
+                    };
+                } catch (e) {
+                    // Some types (shortcuts, forms, etc.) can't be exported.
+                    const msg = e && e.message ? String(e.message) : '';
+                    const isBadRequest = msg.includes('The requested conversion is not supported') || (e && e.code === 400);
+                    if (isBadRequest) {
+                        const err = new Error('This Google file type cannot be exported for download/drag.');
+                        err.code = 'EXPORT_NOT_SUPPORTED';
+                        throw err;
+                    }
+                    throw e;
+                }
+            }
+
+            // Binary content
+            const res = await drive.files.get(
+                { fileId, alt: 'media' },
+                { responseType: 'arraybuffer' }
+            );
+
+            const buffer = Buffer.from(res.data);
+            const base64 = buffer.toString('base64');
+
+            return { name, mimeType, base64 };
+        } catch (err) {
+            this._handleAuthError(err);
+        }
+    }
+
+    async downloadStream(fileId) {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        try {
+            const drive = this._drive();
+
+            // Get metadata
+            const meta = await drive.files.get({
+                fileId,
+                fields: 'id,name,mimeType,size'
+            });
+
+            const originalName = meta.data.name || 'download';
+            const originalMime = meta.data.mimeType || 'application/octet-stream';
+            const size = meta.data.size ? Number(meta.data.size) : undefined;
+
+            // For Google Docs types, stream export.
+            if (originalMime && originalMime.startsWith('application/vnd.google-apps')) {
+                const exp = pickExport(originalMime) || { mimeType: 'application/pdf', ext: '.pdf' };
+
+                try {
+                    const exportRes = await drive.files.export(
+                        { fileId, mimeType: exp.mimeType },
+                        { responseType: 'stream' }
+                    );
+
+                    return {
+                        name: ensureExt(originalName, exp.ext),
+                        mimeType: exp.mimeType,
+                        size: undefined,
+                        stream: exportRes.data
+                    };
+                } catch (e) {
+                    const msg = e && e.message ? String(e.message) : '';
+                    const isBadRequest = msg.includes('The requested conversion is not supported') || (e && e.code === 400);
+                    if (isBadRequest) {
+                        const err = new Error('This Google file type cannot be exported for download/drag.');
+                        err.code = 'EXPORT_NOT_SUPPORTED';
+                        throw err;
+                    }
+                    throw e;
+                }
+            }
+
+            // Binary content
+            const res = await drive.files.get(
+                { fileId, alt: 'media' },
+                { responseType: 'stream' }
+            );
+
+            return { name: originalName, mimeType: originalMime, size, stream: res.data };
+        } catch (err) {
+            this._handleAuthError(err);
+        }
+    }
+
+    async uploadStream({ folderId = 'root', name, mimeType, stream }) {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        try {
+            const drive = this._drive();
+
+            const fileMetadata = {
+                name: name || 'upload.bin',
+                parents: folderId && folderId !== 'root' ? [folderId] : undefined
+            };
+
+            const res = await drive.files.create({
+                requestBody: fileMetadata,
+                media: {
+                    mimeType: mimeType || 'application/octet-stream',
+                    body: stream
+                },
+                fields: 'id,name,mimeType,size,modifiedTime,webViewLink'
+            });
+
+            return {
+                id: res.data.id,
+                name: res.data.name,
+                type: 'file',
+                provider: this.id,
+                mimeType: res.data.mimeType,
+                size: res.data.size ? Number(res.data.size) : undefined,
+                modifiedTime: res.data.modifiedTime,
+                webViewLink: res.data.webViewLink
+            };
+        } catch (err) {
+            this._handleAuthError(err);
+        }
+    }
+
+    async rename(fileId, newName) {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        if (!newName || !String(newName).trim()) throw new Error('New name is required');
+
+        try {
+            const drive = this._drive();
+            const res = await drive.files.update({
+                fileId,
+                requestBody: { name: String(newName).trim() },
+                fields: 'id,name,modifiedTime'
+            });
+
+            return {
+                id: res.data.id,
+                name: res.data.name,
+                modifiedTime: res.data.modifiedTime
+            };
+        } catch (e) {
+            if (isInsufficientPermissions(e)) {
+                const err = new Error('Google rename failed: insufficient permissions. Reconnect Google with a write scope (https://www.googleapis.com/auth/drive).');
+                err.code = 'INSUFFICIENT_PERMISSIONS';
+                throw err;
+            }
+            this._handleAuthError(e);
+        }
+    }
+
+    async deleteFile(fileId) {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        try {
+            const drive = this._drive();
+            await drive.files.delete({ fileId });
+            return true;
+        } catch (err) {
+            this._handleAuthError(err);
+        }
+    }
+
+    async upload(folderId, file) {
+        throw new Error('Not implemented');
+    }
+
+    async status() {
+        return {
+            connected: this.tokenStore.exists(this.id, this.accountKey),
+            providerId: this.id,
+            accountKey: this.accountKey
+        };
+    }
+
+    async startAuth() {
+        this._ensureConfigured();
+        // regenerate state each time to avoid reuse
+        this._oauthState = this.accountKey ? `cloudly:${this.accountKey}:${Math.random().toString(16).slice(2)}` : null;
+
+        return this.oauth2.generateAuthUrl({
+            access_type: 'offline',
+            prompt: 'consent',
+            scope: this.scopes,
+            ...(this._oauthState ? { state: this._oauthState } : {})
+        });
+    }
+
+    async completeAuth(params) {
+        this._ensureConfigured();
+        const code = params && params.code;
+        if (!code) throw new Error('Missing "code"');
+
+        // If state is present, ensure this callback is for this disk/account.
+        const incomingState = params && params.state ? String(params.state) : '';
+        if (this.accountKey && incomingState) {
+            // accept any state that is clearly for this accountKey
+            const expectedPrefix = `cloudly:${this.accountKey}:`;
+            if (!incomingState.startsWith(expectedPrefix)) {
+                const err = new Error('OAUTH_STATE_MISMATCH');
+                err.code = 'OAUTH_STATE_MISMATCH';
+                throw err;
+            }
+        }
+
+        const { tokens } = await this.oauth2.getToken(code);
+        this.tokenStore.write(this.id, this.accountKey, tokens);
+        return { ok: true };
+    }
+
+    async disconnect() {
+        this.tokenStore.delete(this.id, this.accountKey);
+        return true;
+    }
+
+    async createFolder(parentFolderId = 'root', name) {
+        this._ensureConfigured();
+        this._ensureConnected();
+
+        const folderName = (name || '').toString().trim();
+        if (!folderName) throw new Error('Folder name is required');
+
+        try {
+            const drive = this._drive();
+            const res = await drive.files.create({
+                requestBody: {
+                    name: folderName,
+                    mimeType: 'application/vnd.google-apps.folder',
+                    parents: parentFolderId && parentFolderId !== 'root' ? [parentFolderId] : undefined
+                },
+                fields: 'id,name,mimeType,modifiedTime,webViewLink'
+            });
+
+            return {
+                id: res.data.id,
+                name: res.data.name,
+                type: 'folder',
+                provider: this.id,
+                mimeType: res.data.mimeType,
+                modifiedTime: res.data.modifiedTime,
+                webViewLink: res.data.webViewLink
+            };
+        } catch (e) {
+            if (isInsufficientPermissions(e)) {
+                const err = new Error('Google create folder failed: insufficient permissions. Reconnect Google with a write scope (https://www.googleapis.com/auth/drive).');
+                err.code = 'INSUFFICIENT_PERMISSIONS';
+                throw err;
+            }
+            this._handleAuthError(e);
+        }
+    }
+}
+
+module.exports = { GoogleProvider };

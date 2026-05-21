@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Cloud File Explorer</title>
+    <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+    <header class="app-header">
+        <div class="brand">
+            <img class="brand-logo" src="../assets/cloudly_logo.png" alt="Cloudly" />
+            <div class="brand-subtitle" data-i18n="brandSubtitle">Multi-cloud file browser</div>
+        </div>
+
+        <div class="toolbar">
+            <label class="field">
+                <span class="field-label" data-i18n="providerLabel">Provider</span>
+                <select id="provider-select" aria-label="Provider"></select>
+            </label>
+
+            <button id="btn-add-disk" class="primary" data-i18n="addDrive">Add drive</button>
+            
+            <button id="btn-upload" class="primary" data-i18n="upload" data-i18n-title="uploadToSelectedDrive" title="Upload to selected drive">+ Upload</button>
+            <button id="btn-duplicates" data-i18n="duplicates" data-i18n-title="findDuplicatesAcrossDrives" title="Find duplicate files across drives">Duplicates</button>
+
+            <button id="btn-lang" class="small" data-i18n="langToggle" data-i18n-title="switchLanguage" title="Switch language">UKR</button>
+
+            <div id="providers-status" class="providers-status" aria-label="Providers status"></div>
+        </div>
+    </header>
+
+    <main class="app-main">
+        <aside class="sidebar" id="sidebar">
+            <div class="sidebar-header">
+                <div class="sidebar-title" data-i18n="drivesTitle">Drives</div>
+                <button id="btn-sidebar-toggle" class="sidebar-toggle" data-i18n-title="collapseDrives" title="Collapse drives">&lt;</button>
+            </div>
+            <div id="tree" class="tree"></div>
+        </aside>
+
+        <section class="content">
+            <div class="items" id="items-panel">
+                <div class="items-header">
+                    <h2 class="panel-title" data-i18n="itemsTitle">Items</h2>
+
+                    <div class="items-tools">
+                        <div class="nav-box" aria-label="Navigation">
+                            <button id="btn-back" class="nav-btn" title="Back" data-i18n-title="navBackTitle">&lt;</button>
+                            <button id="btn-forward" class="nav-btn" title="Forward" data-i18n-title="navForwardTitle">&gt;</button>
+                        </div>
+
+                        <input id="search" class="search" type="search" placeholder="Search in folder..." aria-label="Search" data-i18n-placeholder="searchPlaceholder" />
+                    </div>
+
+                    <div class="items-path" id="items-path">-</div>
+                </div>
+
+                <div class="table-wrap">
+                    <table class="items-table" aria-label="Items table">
+                        <thead>
+                            <tr>
+                                <th data-i18n="nameColumn">Name</th>
+                                <th data-i18n="typeColumn">Type</th>
+                                <th class="col-date" data-i18n="modifiedColumn">Modified</th>
+                                <th class="col-size" data-i18n="sizeColumn">Size</th>
+                            </tr>
+                        </thead>
+                        <tbody id="items-tbody"></tbody>
+                    </table>
+                </div>
+            </div>
+        </section>
+    </main>
+
+    <!-- Transfer/progress overlay (used for downloads/uploads/duplicate scan) -->
+    <div id="transfer-overlay" class="transfer-overlay hidden" aria-hidden="true">
+        <div class="transfer-card" role="dialog" aria-modal="true" aria-label="Transfer progress">
+            <div id="transfer-title" class="transfer-title" data-i18n="working">Working...</div>
+            <div id="transfer-subtitle" class="transfer-subtitle"></div>
+
+            <div class="transfer-bar" style="margin-top:10px;">
+                <div id="transfer-bar-fill" class="transfer-bar-fill"></div>
+            </div>
+
+            <div style="display:flex;align-items:center;justify-content:space-between;margin-top:10px;gap:10px;">
+                <div id="transfer-percent" class="transfer-percent"></div>
+                <div class="transfer-actions">
+                    <button id="transfer-cancel" class="danger" type="button" data-i18n="cancel">Cancel</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <footer class="app-footer">
+        <div id="status-text" data-i18n="loading">Loading...</div>
+        <div class="muted" style="margin-left:auto;font-size:11px;" id="js-alive"> </div>
+    </footer>
+
+    <script>
+      // shows that renderer JS executed at least inline
+      document.addEventListener('DOMContentLoaded', () => {
+        try {
+          const el = document.getElementById('js-alive');
+          if (el && window.i18n && typeof window.i18n.t === 'function') el.textContent = window.i18n.t('uiReady');
+        } catch {}
+      });
+    </script>
+    <script src="i18n.js" charset="UTF-8"></script>
+    <script src="app.js" charset="UTF-8"></script>
+</body>
+</html>

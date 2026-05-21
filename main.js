@@ -1,0 +1,1328 @@
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, dialog, nativeImage } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const crypto = require('crypto');
+const dotenv = require('dotenv');
+const archiver = require('archiver');
+const { pipeline } = require('stream/promises');
+const { Transform, Readable } = require('stream');
+const sanitizeFilename = require('sanitize-filename');
+const mime = require('mime-types');
+
+const { VirtualFS } = require('./services/vfs.service.js');
+const { startOAuthCallbackServer } = require('./services/oauth-callback-server.js');
+const { getOAuthCallbackPort } = require('./services/config.js');
+
+dotenv.config();
+
+const vfs = new VirtualFS();
+
+let win;
+let tray;
+let oauthServer;
+
+const dragCache = new Map();
+
+const jobs = new Map(); // jobId -> { canceled: boolean }
+
+// progress throttling per job
+const lastProgressAt = new Map(); // jobId -> ms
+const PROGRESS_MIN_INTERVAL_MS = 80;
+
+// Convert fetch/undici Web ReadableStream into Node.js Readable.
+// Some providers (e.g., OneDrive via fetch) return a Web stream; pipeline() needs a Node Readable.
+function toNodeReadable(stream) {
+    if (!stream) return Readable.from([]);
+
+    // Node stream already
+    if (typeof stream.pipe === 'function') return stream;
+
+    // Web ReadableStream (WHATWG)
+    if (typeof Readable.fromWeb === 'function' && typeof stream.getReader === 'function') {
+        return Readable.fromWeb(stream);
+    }
+
+    // Iterable/async-iterable fallback
+    if (typeof stream[Symbol.asyncIterator] === 'function' || typeof stream[Symbol.iterator] === 'function') {
+        return Readable.from(stream);
+    }
+
+    throw new Error('Unsupported stream type');
+}
+
+function newJob() {
+    const id = crypto.randomBytes(8).toString('hex');
+    jobs.set(id, { canceled: false });
+    lastProgressAt.set(id, 0);
+    return id;
+}
+
+function cancelJob(id) {
+    const j = jobs.get(id);
+    if (j) j.canceled = true;
+}
+
+// when finishing a job, remove throttle entry too
+// NOTE: call this instead of jobs.delete(jobId)
+function finishJob(jobId) {
+    jobs.delete(jobId);
+    lastProgressAt.delete(jobId);
+}
+
+function sendProgress(payload) {
+    if (!win || win.isDestroyed()) return;
+
+    // throttle high-frequency byte progress
+    const jobId = payload && payload.jobId;
+    if (jobId && payload && payload.done === false && typeof payload.transferred === 'number') {
+        const now = Date.now();
+        const last = lastProgressAt.get(jobId) || 0;
+        if (now - last < PROGRESS_MIN_INTERVAL_MS) return;
+        lastProgressAt.set(jobId, now);
+    }
+
+    win.webContents.send('transfer-progress', payload);
+}
+
+function safeFilename(name) {
+    const fallback = `file-${Date.now()}`;
+    const raw = (name || '').toString().trim() || fallback;
+
+    const cleaned = raw
+        .replace(/[\\/:*?"<>|]/g, '_')
+        .replace(/[\u0000-\u001f]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const base = cleaned || fallback;
+    const reserved = /^(con|prn|aux|nul|com\d|lpt\d)$/i;
+    const finalName = reserved.test(base) ? `${base}_` : base;
+
+    if (finalName.length > 120) {
+        const ext = path.extname(finalName);
+        const stem = path.basename(finalName, ext);
+        return stem.slice(0, 120 - ext.length) + ext;
+    }
+
+    return finalName;
+}
+
+function safeZipPath(relPath) {
+    // Keep folder structure but sanitize each segment so Windows extract won't break.
+    const norm = String(relPath || '').replace(/\\/g, '/');
+    const parts = norm.split('/').filter(Boolean);
+    const safeParts = parts.map((p) => {
+        const cleaned = sanitizeFilename(p, { replacement: '_' });
+        return cleaned || 'item';
+    });
+    return safeParts.join('/');
+}
+
+function tryUnlink(filePath) {
+    try {
+        if (filePath && fs.existsSync(filePath)) fs.unlinkSync(filePath);
+    } catch {
+        // ignore
+    }
+}
+
+function uniqueTempPath(originalName) {
+    const safe = safeFilename(originalName);
+    const ext = path.extname(safe);
+    const stem = path.basename(safe, ext);
+    const suffix = crypto.randomBytes(4).toString('hex');
+    const final = `${stem}-${suffix}${ext}`;
+    return path.join(os.tmpdir(), final);
+}
+
+function createProgressStream({ jobId, label, totalBytes }) {
+    let transferred = 0;
+    const startedAt = Date.now();
+
+    return new Transform({
+        transform(chunk, _enc, cb) {
+            const j = jobs.get(jobId);
+            if (j && j.canceled) {
+                cb(new Error('CANCELED'));
+                return;
+            }
+
+            transferred += chunk.length;
+            const elapsedMs = Math.max(1, Date.now() - startedAt);
+            const bytesPerSec = Math.round((transferred / elapsedMs) * 1000);
+
+            sendProgress({
+                jobId,
+                label,
+                transferred,
+                total: totalBytes,
+                bytesPerSec,
+                done: false
+            });
+
+            cb(null, chunk);
+        }
+    });
+}
+
+let lastAuthTargetByProvider = { google: null, onedrive: null };
+
+async function ensureOAuthServer() {
+    if (oauthServer) return oauthServer;
+
+    const preferredPort = getOAuthCallbackPort();
+
+    const tryStart = async (port) => {
+        return await startOAuthCallbackServer({
+            port,
+            onCallback: async ({ providerId, diskId, params }) => {
+                try {
+                    // Prefer diskId encoded in state (multi-account safe)
+                    const st = params && params.state ? String(params.state) : '';
+                    let diskFromState = '';
+                    if (st.startsWith('cloudly:')) {
+                        // cloudly:<diskId>:<nonce>
+                        const parts = st.split(':');
+                        if (parts.length >= 3) diskFromState = parts[1];
+                    }
+
+                    const effectiveDiskId = (diskFromState || (diskId || '')).toString().trim();
+
+                    const targetDiskId = (effectiveDiskId && vfs.adapters && vfs.adapters[effectiveDiskId])
+                        ? effectiveDiskId
+                        : (providerId === 'google' ? lastAuthTargetByProvider.google : lastAuthTargetByProvider.onedrive);
+
+                    const adapter = (targetDiskId && vfs.adapters && vfs.adapters[targetDiskId])
+                        ? vfs.adapters[targetDiskId]
+                        : (vfs.adapters && vfs.adapters[providerId]);
+
+                    if (adapter && typeof adapter.completeAuth === 'function') {
+                        await adapter.completeAuth(params);
+                        if (win && !win.isDestroyed()) {
+                            win.webContents.send('auth-updated', { providerId: targetDiskId || providerId });
+                        }
+                    } else {
+                        console.warn('[oauth] No adapter to complete auth for', { providerId, effectiveDiskId, targetDiskId });
+                    }
+                } catch (e) {
+                    console.error('OAuth callback error', e);
+                    throw e; // let callback server show error page
+                }
+            }
+        });
+    };
+
+    // If port is in use (e.g. multiple app instances), try a few next ports.
+    let lastErr = null;
+    for (let i = 0; i < 10; i++) {
+        const port = preferredPort + i;
+        try {
+            oauthServer = await tryStart(port);
+            console.log(`OAuth callback server listening on http://localhost:${port}`);
+            return oauthServer;
+        } catch (e) {
+            lastErr = e;
+            const code = e && e.code ? String(e.code) : '';
+            const msg = e && e.message ? String(e.message) : '';
+            if (code === 'EADDRINUSE' || msg.includes('EADDRINUSE') || msg.includes('address already in use')) {
+                continue;
+            }
+            break;
+        }
+    }
+
+    console.error('Failed to start OAuth callback server', lastErr);
+    throw lastErr;
+}
+
+function createWindow() {
+    console.log('createWindow called');
+    win = new BrowserWindow({
+        width: 1200,
+        height: 800,
+        show: false,
+        webPreferences: {
+            preload: path.join(__dirname, "preload.js"),
+            contextIsolation: true,
+            nodeIntegration: false
+        }
+    });
+
+    // Hide default menu bar for end-users (Windows/Linux). Keep menus in dev if desired.
+    // Also remove the application menu so Electron doesn't render File/Edit/View.
+    if (app.isPackaged) {
+        try {
+            Menu.setApplicationMenu(null);
+            win.setMenuBarVisibility(false);
+            win.setAutoHideMenuBar(true);
+            win.setMenu(null);
+        } catch {
+            // ignore
+        }
+    }
+
+    win.loadFile(path.join(__dirname, "renderer/index.html"));
+
+    win.once('ready-to-show', () => {
+        console.log('window ready-to-show');
+        win.show();
+    });
+
+    win.on("close", (e) => {
+        e.preventDefault();
+        win.hide();
+    });
+}
+
+function createTray() {
+    const preferred = path.join(__dirname, "assets/cloudly_logo.png");
+    const fallback = path.join(__dirname, "assets/tray.png");
+
+    const trayIcon = fs.existsSync(preferred) ? preferred : fallback;
+    if (!trayIcon || !fs.existsSync(trayIcon)) {
+        console.warn('Tray icon not found - skipping tray creation');
+        return;
+    }
+
+    console.log('createTray called');
+    tray = new Tray(trayIcon);
+
+    const menu = Menu.buildFromTemplate([
+        { label: "Open", click: () => win.show() },
+        { label: "Exit", click: () => app.exit() }
+    ]);
+
+    tray.setToolTip("Cloudly");
+    tray.setContextMenu(menu);
+
+    tray.on("click", () => {
+        win.isVisible() ? win.hide() : win.show();
+    });
+}
+
+// Ensure single instance to avoid OAuth callback port conflicts and duplicated background services.
+const gotTheLock = app.requestSingleInstanceLock();
+if (!gotTheLock) {
+    app.quit();
+} else {
+    app.on('second-instance', () => {
+        try {
+            if (win && !win.isDestroyed()) {
+                if (!win.isVisible()) win.show();
+                if (win.isMinimized()) win.restore();
+                win.focus();
+            }
+        } catch {
+            // ignore
+        }
+    });
+}
+
+app.whenReady().then(async () => {
+    try {
+        console.log('[paths] userData =', app.getPath('userData'));
+    } catch { /* ignore */ }
+
+    await ensureOAuthServer();
+    createWindow();
+    createTray();
+});
+
+ipcMain.handle('cancel-transfer', (_, { jobId }) => {
+    cancelJob(jobId);
+    return { ok: true };
+});
+
+ipcMain.handle("ping", () => "pong from backend");
+ipcMain.handle("list-disks", () => vfs.listDisks());
+
+ipcMain.handle("list-files", async (_, { disk, folderId, options }) => {
+    const res = await vfs.listFiles(disk, folderId, options || {});
+    const items = (res && res.items) ? res.items : [];
+
+    // Hide internal part files; show manifests as virtual files.
+    const virtuals = [];
+    const filtered = [];
+
+    for (const it of items) {
+        const n = it.name || '';
+        if (n.includes('.cloudly.part-') || n.endsWith('.cloudly.part-00000') || n.includes('.cloudly.part-') || n.endsWith('.replica')) {
+            // hide internal chunks
+            continue;
+        }
+
+        if (n.endsWith('.cloudly.manifest.json')) {
+            // represent as a single virtual file (downloadable)
+            virtuals.push({
+                ...it,
+                type: 'file',
+                isDistributed: true,
+                manifestFileId: it.id,
+                displayName: n.replace(/\.cloudly\.manifest\.json$/i, ''),
+                name: n.replace(/\.cloudly\.manifest\.json$/i, ''),
+                mimeType: 'cloudly/distributed',
+                // show total size (renderer may augment with local usage)
+                size: undefined
+            });
+            continue;
+        }
+
+        filtered.push(it);
+    }
+
+    return { ...res, items: [...virtuals, ...filtered] };
+});
+
+ipcMain.handle("list-all-items", async (_, { options }) => {
+    const res = await vfs.listAllItems(options || {});
+    const items = (res && res.items) ? res.items : [];
+
+    const out = [];
+
+    for (const it of items) {
+        const n = it.name || '';
+
+        // hide internal chunks
+        if (n.includes('.cloudly.part-') || n.endsWith('.replica')) continue;
+
+        // convert manifest into virtual file
+        if (n.endsWith('.cloudly.manifest.json')) {
+            out.push({
+                ...it,
+                type: 'file',
+                isDistributed: true,
+                name: n.replace(/\.cloudly\.manifest\.json$/i, ''),
+                mimeType: 'cloudly/distributed',
+                size: undefined
+            });
+            continue;
+        }
+
+        out.push(it);
+    }
+
+    return { ...res, items: out, nextPageToken: null };
+});
+
+ipcMain.handle('download-distributed-saveas', async (_, { disk, manifestFileId, suggestedName }) => {
+    const jobId = newJob();
+    let outPath = null;
+
+    try {
+        const manifest = await vfs.loadManifestByFileId(disk, manifestFileId);
+        const defaultName = safeFilename(suggestedName || manifest.filename || 'file');
+        const defaultPath = path.join(app.getPath('downloads'), defaultName);
+
+        const res = await dialog.showSaveDialog(win, {
+            title: uiText('saveDistributedTitle'),
+            defaultPath,
+            buttonLabel: uiText('save')
+        });
+
+        if (res.canceled || !res.filePath) {
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        outPath = res.filePath;
+
+        const total = typeof manifest.size === 'number' ? manifest.size : undefined;
+        sendProgress({ jobId, label: `I18N:transfer.reconstructing/${defaultName}`, transferred: 0, total, done: false });
+
+        let transferred = 0;
+        await vfs.reconstructDistributedToFile(manifest, outPath, {
+            onChunk: (ch) => {
+                const inc = typeof ch.size === 'number' ? ch.size : 0;
+                transferred += inc;
+                sendProgress({
+                    jobId,
+                    label: `I18N:transfer.reconstructingChunk/${defaultName}/${ch.idx + 1}`,
+                    transferred,
+                    total,
+                    done: false
+                });
+
+                const j = jobs.get(jobId);
+                if (j && j.canceled) {
+                    throw new Error('CANCELED');
+                }
+            }
+        });
+
+        sendProgress({ jobId, label: `I18N:transfer.saved/${path.basename(outPath)}`, transferred: total || transferred, total, done: true });
+        finishJob(jobId);
+        return { ok: true, path: outPath, jobId };
+    } catch (e) {
+        if (String(e.message || e).includes('CANCELED')) {
+            tryUnlink(outPath);
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        tryUnlink(outPath);
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+ipcMain.handle('download-file-saveas', async (_, { disk, fileId }) => {
+    const jobId = newJob();
+    let outPath = null;
+
+    try {
+        const streamResRaw = await vfs.downloadStream(disk, fileId);
+        const streamRes = { ...streamResRaw, stream: toNodeReadable(streamResRaw.stream) };
+
+        const defaultPath = path.join(app.getPath('downloads'), safeFilename(streamRes.name));
+
+        const res = await dialog.showSaveDialog(win, {
+            title: uiText('saveFileTitle'),
+            defaultPath,
+            buttonLabel: uiText('save')
+        });
+
+        if (res.canceled || !res.filePath) {
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        outPath = res.filePath;
+
+        sendProgress({ jobId, label: `I18N:transfer.downloading/${streamRes.name}`, transferred: 0, total: streamRes.size, done: false });
+
+        const out = fs.createWriteStream(outPath);
+        const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${streamRes.name}`, totalBytes: streamRes.size });
+
+        await pipeline(streamRes.stream, prog, out);
+
+        sendProgress({ jobId, label: `I18N:transfer.downloaded/${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
+        finishJob(jobId);
+        return { ok: true, path: outPath, mimeType: streamRes.mimeType, name: path.basename(outPath), jobId };
+    } catch (e) {
+        if (String(e.message || e).includes('CANCELED')) {
+            tryUnlink(outPath);
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        tryUnlink(outPath);
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderName }) => {
+    const jobId = newJob();
+    let outPath = null;
+
+    try {
+        const rootName = safeFilename(folderName || 'folder');
+        const defaultPath = path.join(app.getPath('downloads'), `${rootName}.zip`);
+
+        const res = await dialog.showSaveDialog(win, {
+            title: uiText('saveFolderZipTitle'),
+            defaultPath,
+            buttonLabel: uiText('save')
+        });
+
+        if (res.canceled || !res.filePath) {
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        outPath = res.filePath;
+
+        const output = fs.createWriteStream(outPath);
+        const archive = archiver('zip', { zlib: { level: 9 } });
+
+        const done = new Promise((resolve, reject) => {
+            output.on('close', resolve);
+            output.on('error', reject);
+            archive.on('warning', (err) => console.warn('archiver warning', err));
+            archive.on('error', reject);
+        });
+
+        archive.pipe(output);
+
+        const files = await vfs.listFolderTree(disk, folderId, { rootName, maxItems: 5000 });
+        const totalFiles = files.length;
+
+        sendProgress({ jobId, label: `I18N:transfer.zipping/${rootName}`, fileIndex: 0, totalFiles, done: false });
+
+        let idx = 0;
+        for (const f of files) {
+            const j = jobs.get(jobId);
+            if (j && j.canceled) throw new Error('CANCELED');
+
+            idx++;
+            const display = f.relPath || f.name || 'file';
+            sendProgress({ jobId, label: `I18N:transfer.adding/${display}`, fileIndex: idx, totalFiles, done: false });
+
+            const streamResRaw = await vfs.downloadStream(disk, f.id);
+            const nodeStream = toNodeReadable(streamResRaw.stream);
+
+            const zipPath = safeZipPath(f.relPath || streamResRaw.name || f.name || 'file');
+            const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${display}`, totalBytes: streamResRaw.size });
+
+            archive.append(nodeStream.pipe(prog), { name: zipPath });
+        }
+
+        await archive.finalize();
+        await done;
+
+        sendProgress({ jobId, label: `I18N:transfer.saved/${path.basename(outPath)}`, done: true });
+        finishJob(jobId);
+        return { ok: true, path: outPath, name: path.basename(outPath), jobId };
+    } catch (e) {
+        if (String(e.message || e).includes('CANCELED')) {
+            tryUnlink(outPath);
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        tryUnlink(outPath);
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
+    const key = `${disk}:${fileId}`;
+    const existing = dragCache.get(key);
+    if (existing && existing.path && fs.existsSync(existing.path)) {
+        return { ok: true, path: existing.path, name: existing.name };
+    }
+
+    const jobId = newJob();
+    let tmpPath = null;
+
+    try {
+        const streamResRaw = await vfs.downloadStream(disk, fileId);
+        const stream = toNodeReadable(streamResRaw.stream);
+
+        tmpPath = uniqueTempPath(streamResRaw.name);
+
+        sendProgress({ jobId, label: `Preparing drag ${streamResRaw.name}`, transferred: 0, total: streamResRaw.size, done: false });
+        const out = fs.createWriteStream(tmpPath);
+        const prog = createProgressStream({ jobId, label: `Preparing drag ${streamResRaw.name}`, totalBytes: streamResRaw.size });
+        await pipeline(stream, prog, out);
+
+        sendProgress({ jobId, label: `Ready to drag ${streamResRaw.name}`, done: true });
+        finishJob(jobId);
+
+        dragCache.set(key, { path: tmpPath, name: path.basename(tmpPath), ts: Date.now() });
+
+        if (dragCache.size > 50) {
+            const entries = [...dragCache.entries()].sort((a, b) => a[1].ts - b[1].ts);
+            for (let i = 0; i < entries.length - 40; i++) {
+                const p = entries[i][1].path;
+                dragCache.delete(entries[i][0]);
+                tryUnlink(p);
+            }
+        }
+
+        return { ok: true, path: tmpPath, name: path.basename(tmpPath), jobId };
+    } catch (e) {
+        const msg = String((e && e.message) ? e.message : e);
+
+        if (msg.includes('CANCELED')) {
+            tryUnlink(tmpPath);
+            sendProgress({ jobId, label: 'Canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        // Friendly error for Google export limitations
+        if ((e && e.code === 'EXPORT_NOT_SUPPORTED') || msg.includes('conversion is not supported')) {
+            tryUnlink(tmpPath);
+            sendProgress({ jobId, label: 'Error', error: 'This file type cannot be exported for drag/download.', done: true });
+            finishJob(jobId);
+            return { ok: false, error: 'EXPORT_NOT_SUPPORTED', jobId };
+        }
+
+        tryUnlink(tmpPath);
+        sendProgress({ jobId, label: 'Error', error: msg, done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+ipcMain.handle('start-file-drag', async (event, { filePath }) => {
+    if (!filePath || !fs.existsSync(filePath)) return { ok: false };
+    const wc = event.sender;
+
+    // Drag icon must be an image. Never pass the dragged file itself.
+    let icon = null;
+    try {
+        const preferred = path.join(__dirname, 'assets', 'tray.png');
+        const fallback = path.join(__dirname, 'assets', 'cloudly_logo.png');
+        const iconPath = fs.existsSync(preferred) ? preferred : (fs.existsSync(fallback) ? fallback : null);
+        icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+        if (icon && !icon.isEmpty()) {
+            // keep cursor icon modest
+            icon = icon.resize({ width: 64, height: 64 });
+        }
+    } catch {
+        icon = nativeImage.createEmpty();
+    }
+
+    wc.startDrag({
+        file: filePath,
+        icon
+    });
+
+    return { ok: true };
+});
+
+ipcMain.handle('rename-item', async (_, { disk, itemId, newName }) => {
+    return await vfs.rename(disk, itemId, newName);
+});
+
+ipcMain.handle('get-providers', () => vfs.getProviders());
+
+ipcMain.handle('add-disk', (_, { providerId, position }) => {
+    const disk = vfs.addDisk(providerId, position);
+    return { disk, disks: vfs.listDisks() };
+});
+
+ipcMain.handle('remove-disk', (_, { diskId }) => {
+    const idx = vfs.removeDisk(diskId);
+    return { index: idx, disks: vfs.listDisks() };
+});
+
+ipcMain.handle('provider-status', async (_, { providerId }) => {
+    try {
+        // providerId may be a diskId (e.g. google-2) in multi-account mode.
+        const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
+        if (adapter && typeof adapter.status === 'function') {
+            return await adapter.status();
+        }
+
+        // fallback to old API: providerId is 'google' / 'onedrive'
+        return await vfs.providerStatus(providerId);
+    } catch (e) {
+        console.error('[ipc] provider-status failed', providerId, e);
+        throw e;
+    }
+});
+
+ipcMain.handle('start-auth', async (_, { providerId }) => {
+    try {
+        await ensureOAuthServer();
+
+        const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
+        if (adapter && typeof adapter.startAuth === 'function') {
+            const prov = providerId.split('-')[0];
+            if (prov === 'google') lastAuthTargetByProvider.google = providerId;
+            if (prov === 'onedrive') lastAuthTargetByProvider.onedrive = providerId;
+
+            const url = await adapter.startAuth();
+            if (url) await shell.openExternal(url);
+            return url;
+        }
+
+        // fallback: old provider-level auth
+        const adapter2 = vfs.adapters && vfs.adapters[providerId];
+        if (adapter2 && typeof adapter2.startAuth === 'function') {
+            const url = await adapter2.startAuth();
+            if (url) await shell.openExternal(url);
+            return url;
+        }
+
+        console.warn('[ipc] start-auth: no adapter for', providerId);
+        return null;
+    } catch (e) {
+        console.error('[ipc] start-auth failed', providerId, e);
+        throw e;
+    }
+});
+
+ipcMain.handle('disconnect', async (_, { providerId }) => {
+    try {
+        const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
+        if (adapter && typeof adapter.disconnect === 'function') {
+            const ok = await adapter.disconnect();
+            if (win && !win.isDestroyed()) {
+                win.webContents.send('auth-updated', { providerId });
+            }
+            return ok;
+        }
+
+        // fallback: old provider-level disconnect
+        const adapter2 = vfs.adapters && vfs.adapters[providerId];
+        if (adapter2 && typeof adapter2.disconnect === 'function') {
+            const ok = await adapter2.disconnect();
+            if (win && !win.isDestroyed()) {
+                win.webContents.send('auth-updated', { providerId });
+            }
+            return ok;
+        }
+
+        console.warn('[ipc] disconnect: no adapter for', providerId);
+        return false;
+    } catch (e) {
+        console.error('[ipc] disconnect failed', providerId, e);
+        throw e;
+    }
+});
+
+ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
+    const jobId = newJob();
+
+    try {
+        const forceDistributed = !!options.forceDistributed;
+        let filePath = options.filePath || null;
+
+        if (!filePath) {
+            const pick = await dialog.showOpenDialog(win, {
+                title: uiText('selectFileToUpload'),
+                properties: ['openFile']
+            });
+
+            if (pick.canceled || !pick.filePaths || !pick.filePaths[0]) {
+                finishJob(jobId);
+                return { ok: false, canceled: true, jobId };
+            }
+
+            filePath = pick.filePaths[0];
+        }
+
+        const stat = fs.statSync(filePath);
+        const size = stat.size;
+        const name = path.basename(filePath);
+        const mimeType = mime.lookup(name) || 'application/octet-stream';
+
+        // If file fits in selected disk -> normal upload
+        let quota = null;
+        try {
+            quota = await vfs.getDiskQuota(disk);
+        } catch {
+            quota = null;
+        }
+
+        const canFit = quota && typeof quota.remaining === 'number' ? quota.remaining >= size : false;
+
+        // If doesn't fit and not forced: compute replication feasibility and ask UI.
+        if (!canFit && !forceDistributed) {
+            const allDisks = vfs.listDisks().map(d => d.id);
+            const quotas = await Promise.allSettled(allDisks.map(d => vfs.getDiskQuota(d)));
+            const diskQuota = allDisks.map((d, i) => {
+                const r = quotas[i];
+                return {
+                    diskId: d,
+                    quota: (r.status === 'fulfilled') ? r.value : { total: undefined, used: undefined, remaining: undefined }
+                };
+            });
+
+            // Calculate total free space across all disks
+            const totalFree = diskQuota.reduce((sum, dq) => {
+                const rem = dq.quota && typeof dq.quota.remaining === 'number' ? dq.quota.remaining : 0;
+                return sum + rem;
+            }, 0);
+
+            // R=1 feasibility: total free >= file size
+            const canR1 = totalFree >= size;
+
+            // R=2 feasibility: need 2x file size AND at least 2 disks
+            // More precisely: sort remaining desc, check top-2 have enough combined
+            const remainingSorted = diskQuota
+                .map(dq => dq.quota && typeof dq.quota.remaining === 'number' ? dq.quota.remaining : 0)
+                .sort((a, b) => b - a);
+            const canR2 = allDisks.length >= 2 && totalFree >= size * 2 && remainingSorted.length >= 2;
+
+            finishJob(jobId);
+            return {
+                ok: true,
+                mode: 'distributed',
+                needsConfirm: true,
+                reason: 'NOT_ENOUGH_SPACE',
+                filePath,
+                name,
+                size,
+                diskQuota,
+                canR1,
+                canR2,
+                totalFree,
+                jobId: null
+            };
+        }
+
+        const replicationFactor = (options && typeof options.replicationFactor === 'number') ? options.replicationFactor : 2;
+        const label = forceDistributed ? `I18N:transfer.uploadingDistributed/${name}` : `I18N:transfer.uploading/${name}`;
+        sendProgress({ jobId, label, transferred: 0, total: size, done: false });
+
+        if (canFit && !forceDistributed) {
+            const stream = fs.createReadStream(filePath);
+            const prog = createProgressStream({ jobId, label, totalBytes: size });
+
+            const up = await vfs.uploadStream(disk, {
+                folderId: 'root',
+                name,
+                mimeType,
+                size,
+                stream: stream.pipe(prog)
+            });
+
+            sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
+            finishJob(jobId);
+            return { ok: true, mode: 'single', file: up, jobId };
+        }
+
+        // distributed upload across all disks
+        const allDisks = vfs.listDisks().map(d => d.id);
+        const minDisks = replicationFactor >= 2 ? 2 : 1;
+        if (allDisks.length < minDisks) {
+            throw new Error(`Need at least ${minDisks} disk(s) for distributed upload`);
+        }
+
+        // quick check: sum of remaining must be enough
+        const quotas = await Promise.allSettled(allDisks.map(d => vfs.getDiskQuota(d)));
+        const remainingList = quotas
+            .map((r, i) => ({ disk: allDisks[i], remaining: r.status === 'fulfilled' ? r.value.remaining : undefined }))
+            .filter(x => typeof x.remaining === 'number');
+
+        const totalRemaining = remainingList.reduce((a, x) => a + (x.remaining || 0), 0);
+        if (remainingList.length === 0) {
+            throw new Error('Cannot read quotas for distributed upload');
+        }
+
+        const requiredSpace = replicationFactor >= 2 ? size * 2 : size;
+        if (totalRemaining < requiredSpace) {
+            throw new Error(replicationFactor >= 2
+                ? 'Not enough combined free space across disks for replicated upload'
+                : 'Not enough combined free space across disks for distributed upload');
+        }
+
+        let uploadedBytesLogical = 0;
+        const chunkSize = 32 * 1024 * 1024;
+        const totalChunks = Math.ceil(size / chunkSize);
+
+        const createChunkStream = (start, end) => fs.createReadStream(filePath, { start, end });
+
+        await vfs.uploadDistributed({
+            disks: allDisks,
+            name,
+            mimeType,
+            size,
+            targetDiskId: disk,
+            replicationFactor,
+            placementPlan: options && options.placementPlan ? options.placementPlan : undefined,
+            createChunkStream: (start, end) => {
+                const chunkIdx = Math.floor(start / chunkSize);
+                const hash = crypto.createHash('sha256');
+
+                const prog = new Transform({
+                    transform(chunk, _enc, cb) {
+                        const j = jobs.get(jobId);
+                        if (j && j.canceled) {
+                            cb(new Error('CANCELED'));
+                            return;
+                        }
+
+                        hash.update(chunk);
+                        uploadedBytesLogical += chunk.length;
+
+                        sendProgress({
+                            jobId,
+                            label: `${label} (chunk ${chunkIdx + 1}/${totalChunks})`,
+                            transferred: uploadedBytesLogical,
+                            total: size,
+                            done: false
+                        });
+
+                        cb(null, chunk);
+                    },
+                    flush(cb) {
+                        try {
+                            this._cloudlySha256 = hash.digest('hex');
+                        } catch {
+                            // ignore
+                        }
+                        cb();
+                    }
+                });
+
+                const s = createChunkStream(start, end).pipe(prog);
+                s._cloudlySha256Stream = prog;
+                return s;
+            }
+        });
+
+        // Verify distributed result: must have chunks and at least one manifest replica
+        const okChunks = res && Array.isArray(res.chunks) && res.chunks.length > 0;
+        const okManifest = res && res.manifest && Array.isArray(res.manifest.replicas) && res.manifest.replicas.length > 0;
+        if (!okChunks || !okManifest) {
+            throw new Error('Distributed upload finished without manifest/chunks');
+        }
+
+        // Return a virtual file record so renderer can surface it immediately.
+        const firstReplica = res.manifest.replicas[0];
+        const virtualFile = {
+            id: firstReplica.manifestFileId,
+            manifestFileId: firstReplica.manifestFileId,
+            name,
+            displayName: name,
+            type: 'file',
+            isDistributed: true,
+            mimeType: 'cloudly/distributed',
+            size: undefined,
+            _manifestReplicas: res.manifest.replicas
+        };
+
+        sendProgress({ jobId, label: `I18N:transfer.uploadedDistributed/${name}`, transferred: size, total: size, done: true });
+        finishJob(jobId);
+        return { ok: true, mode: 'distributed', result: res, file: virtualFile, jobId };
+    } catch (e) {
+        if (String(e.message || e).includes('CANCELED')) {
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+ipcMain.handle('download-file', async (_, { disk, fileId }) => {
+    const jobId = newJob();
+    let tmpPath = null;
+
+    try {
+        const streamResRaw = await vfs.downloadStream(disk, fileId);
+        const streamRes = { ...streamResRaw, stream: toNodeReadable(streamResRaw.stream) };
+
+        tmpPath = uniqueTempPath(streamRes.name);
+
+        const label = `Downloading ${streamRes.name}`;
+        sendProgress({ jobId, label, transferred: 0, total: streamRes.size, done: false });
+
+        const out = fs.createWriteStream(tmpPath);
+        const prog = createProgressStream({ jobId, label, totalBytes: streamRes.size });
+
+        await pipeline(streamRes.stream, prog, out);
+
+        sendProgress({ jobId, label: `Opened ${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
+        finishJob(jobId);
+
+        // open with default app
+        await shell.openPath(tmpPath);
+
+        return { ok: true, path: tmpPath, name: streamRes.name, jobId };
+    } catch (e) {
+        if (String(e.message || e).includes('CANCELED')) {
+            tryUnlink(tmpPath);
+            sendProgress({ jobId, label: 'Canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        tryUnlink(tmpPath);
+        sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+ipcMain.handle('delete-item', async (_, { disk, itemId }) => {
+    return await vfs.deleteItem(disk, itemId);
+});
+
+ipcMain.handle('delete-distributed', async (_, { disk, manifestFileId }) => {
+    return await vfs.deleteDistributedByManifestFileId(disk, manifestFileId);
+});
+
+ipcMain.handle('open-distributed', async (_, { disk, manifestFileId }) => {
+    const jobId = newJob();
+    let tmpPath = null;
+
+    try {
+        const manifest = await vfs.loadManifestByFileId(disk, manifestFileId);
+        const name = safeFilename(manifest.filename || 'file');
+        tmpPath = uniqueTempPath(name);
+
+        const total = typeof manifest.size === 'number' ? manifest.size : undefined;
+        sendProgress({ jobId, label: `Opening ${name}`, transferred: 0, total, done: false });
+
+        let transferred = 0;
+        await vfs.reconstructDistributedToFile(manifest, tmpPath, {
+            onChunk: (ch) => {
+                const inc = typeof ch.size === 'number' ? ch.size : 0;
+                transferred += inc;
+                sendProgress({
+                    jobId,
+                    label: `Opening ${name} (chunk ${ch.idx + 1})`,
+                    transferred,
+                    total,
+                    done: false
+                });
+
+                const j = jobs.get(jobId);
+                if (j && j.canceled) {
+                    throw new Error('CANCELED');
+                }
+            }
+        });
+
+        sendProgress({ jobId, label: `Opened ${name}`, transferred: total || transferred, total, done: true });
+        finishJob(jobId);
+
+        await shell.openPath(tmpPath);
+
+        return { ok: true, path: tmpPath, name, jobId };
+    } catch (e) {
+        if (String(e.message || e).includes('CANCELED')) {
+            tryUnlink(tmpPath);
+            sendProgress({ jobId, label: 'Canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        tryUnlink(tmpPath);
+        sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+ipcMain.handle('find-duplicates', async (_, { options }) => {
+    // Run as a cancelable job with progress updates.
+    const jobId = newJob();
+
+    try {
+        sendProgress({ jobId, label: 'Scanning duplicates', done: false });
+
+        const res = await vfs.findDuplicatesAllDisks(options || {}, {
+            jobId,
+            onProgress: (p) => {
+                // expects: { label?, fileIndex?, totalFiles?, transferred?, total? }
+                sendProgress({ jobId, done: false, ...(p || {}) });
+            },
+            isCanceled: () => {
+                const j = jobs.get(jobId);
+                return !!(j && j.canceled);
+            }
+        });
+
+        sendProgress({ jobId, label: 'Done', done: true });
+        finishJob(jobId);
+        return { ...res, jobId };
+    } catch (e) {
+        if (String(e.message || e).includes('CANCELED')) {
+            sendProgress({ jobId, label: 'Canceled', done: true });
+            finishJob(jobId);
+            return { ok: false, canceled: true, jobId };
+        }
+
+        sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
+        finishJob(jobId);
+        throw e;
+    }
+});
+
+// Minimal UI text fallback for native dialogs running in main.
+// Renderer has full i18n; here we just avoid crashes.
+function uiText(key) {
+    return String(key || '');
+}
+
+async function ensureRemoteFolder(diskId, parentFolderId, folderName) {
+    const adapter = vfs.adapters && vfs.adapters[diskId];
+    if (!adapter) throw new Error(`No adapter for disk ${diskId}`);
+
+    // Prefer adapter API if provided
+    if (typeof adapter.createFolder === 'function') {
+        const res = await adapter.createFolder(parentFolderId || 'root', folderName);
+        return res && res.id ? res.id : res;
+    }
+
+    // Fallback: some adapters may expose mkdir
+    if (typeof adapter.mkdir === 'function') {
+        const res = await adapter.mkdir(parentFolderId || 'root', folderName);
+        return res && res.id ? res.id : res;
+    }
+
+    throw new Error('Provider does not support folder creation');
+}
+
+async function uploadLocalEntry({ disk, parentFolderId, localPath, jobId, prefixLabel }) {
+    const stat = fs.statSync(localPath);
+
+    if (stat.isDirectory()) {
+        const folderName = path.basename(localPath);
+        const remoteFolderId = await ensureRemoteFolder(disk, parentFolderId, folderName);
+
+        const entries = fs.readdirSync(localPath, { withFileTypes: true });
+        for (const ent of entries) {
+            const child = path.join(localPath, ent.name);
+            await uploadLocalEntry({ disk, parentFolderId: remoteFolderId, localPath: child, jobId, prefixLabel: prefixLabel ? `${prefixLabel}/${folderName}` : folderName });
+        }
+        return;
+    }
+
+    if (!stat.isFile()) return;
+
+    const size = stat.size;
+    const name = path.basename(localPath);
+    const mimeType = mime.lookup(name) || 'application/octet-stream';
+
+    let quota = null;
+    try { quota = await vfs.getDiskQuota(disk); } catch { quota = null; }
+    const canFit = quota && typeof quota.remaining === 'number' ? quota.remaining >= size : true;
+
+    const label = `${prefixLabel ? prefixLabel + ': ' : ''}Uploading ${name}`;
+    sendProgress({ jobId, label, transferred: 0, total: size, done: false });
+
+    if (canFit) {
+        const stream = fs.createReadStream(localPath);
+        const prog = createProgressStream({ jobId, label, totalBytes: size });
+
+        await vfs.uploadStream(disk, {
+            folderId: parentFolderId || 'root',
+            name,
+            mimeType,
+            size,
+            stream: stream.pipe(prog)
+        });
+
+        sendProgress({ jobId, label: `Uploaded ${name}`, transferred: size, total: size, done: false });
+        return;
+    }
+
+    // distributed fallback for big files
+    const allDisks = vfs.listDisks().map(d => d.id);
+    if (allDisks.length < 1) throw new Error('Need at least 1 disk for distributed upload');
+
+    // Determine replication factor based on available space
+    const dQuotas = await Promise.allSettled(allDisks.map(d => vfs.getDiskQuota(d)));
+    const dTotalFree = dQuotas.reduce((sum, r, i) => {
+        const rem = r.status === 'fulfilled' && typeof r.value.remaining === 'number' ? r.value.remaining : 0;
+        return sum + rem;
+    }, 0);
+    const autoR = (allDisks.length >= 2 && dTotalFree >= size * 2) ? 2 : 1;
+
+    let uploadedBytesLogical = 0;
+    const chunkSize = 32 * 1024 * 1024;
+    const totalChunks = Math.ceil(size / chunkSize);
+
+    const createChunkStream = (start, end) => fs.createReadStream(localPath, { start, end });
+
+    await vfs.uploadDistributed({
+        disks: allDisks,
+        name,
+        mimeType,
+        size,
+        replicationFactor: autoR,
+        createChunkStream: (start, end) => {
+            const chunkIdx = Math.floor(start / chunkSize);
+            const hash = crypto.createHash('sha256');
+
+            const prog = new Transform({
+                transform(chunk, _enc, cb) {
+                    const j = jobs.get(jobId);
+                    if (j && j.canceled) {
+                        cb(new Error('CANCELED'));
+                        return;
+                    }
+
+                    hash.update(chunk);
+                    uploadedBytesLogical += chunk.length;
+
+                    sendProgress({
+                        jobId,
+                        label: `${label} (chunk ${chunkIdx + 1}/${totalChunks})`,
+                        transferred: uploadedBytesLogical,
+                        total: size,
+                        done: false
+                    });
+
+                    cb(null, chunk);
+                },
+                flush(cb) {
+                    try { this._cloudlySha256 = hash.digest('hex'); } catch { /* ignore */ }
+                    cb();
+                }
+            });
+
+            const s = createChunkStream(start, end).pipe(prog);
+            s._cloudlySha256Stream = prog;
+            return s;
+        }
+    });
+
+    sendProgress({ jobId, label: `Uploaded ${name} (distributed)`, transferred: size, total: size, done: false });
+}
+
+// === Disk aliases (persisted in userData) ===
+const diskAliasesPath = path.join(app.getPath('userData'), 'disk-aliases.json');
+
+function readDiskAliases() {
+    try {
+        if (!fs.existsSync(diskAliasesPath)) return {};
+        const raw = fs.readFileSync(diskAliasesPath, 'utf8');
+        const json = JSON.parse(raw);
+        return (json && typeof json === 'object') ? json : {};
+    } catch {
+        return {};
+    }
+}
+
+function writeDiskAliases(aliases) {
+    try {
+        fs.mkdirSync(path.dirname(diskAliasesPath), { recursive: true });
+        fs.writeFileSync(diskAliasesPath, JSON.stringify(aliases || {}, null, 2), 'utf8');
+    } catch {
+        // ignore
+    }
+}
+
+ipcMain.handle('get-disk-aliases', () => {
+    return { aliases: readDiskAliases() };
+});
+
+ipcMain.handle('set-disk-alias', (_, { diskId, alias }) => {
+    const id = String(diskId || '').trim();
+    if (!id) return { ok: false };
+
+    const a = (alias === null || alias === undefined) ? '' : String(alias);
+    const trimmed = a.trim();
+
+    const aliases = readDiskAliases();
+    if (!trimmed) delete aliases[id];
+    else aliases[id] = trimmed;
+
+    writeDiskAliases(aliases);
+    return { ok: true, aliases };
+});
+
+ipcMain.handle('get-disk-quota', async (_, { disk }) => {
+    return await vfs.getDiskQuota(disk);
+});
+
+ipcMain.handle('read-distributed-manifest', async (_, { disk, manifestFileId, name }) => {
+    // disk: which disk to read from
+    // manifestFileId: id of *.cloudly.manifest.json in that disk
+    // name is optional and only used as fallback for finding the manifest by filename
+    if (disk && manifestFileId) {
+        return await vfs.loadManifestByFileId(disk, manifestFileId);
+    }
+
+    // fallback: try locate manifest by filename in root
+    const base = String(name || '').trim();
+    if (!disk || !base) return null;
+
+    const manifests = await vfs.findDistributedManifestsInRoot(disk);
+    const expected = base.endsWith('.cloudly.manifest.json') ? base : `${base}.cloudly.manifest.json`;
+    const found = (manifests || []).find(m => (m.name || '') === expected);
+    if (!found) return null;
+
+    return await vfs.loadManifestByFileId(disk, found.id);
+});

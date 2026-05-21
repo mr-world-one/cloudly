@@ -1,0 +1,887 @@
+const { googleMock } = require('../providers/google.mock.js');
+const { GoogleProvider } = require('../providers/google.provider.js');
+const { OneDriveProvider } = require('../providers/onedrive.provider.js');
+const { Readable } = require('stream');
+const crypto = require('crypto');
+
+class VirtualFS {
+    constructor() {
+        this.providers = [
+            { id: 'google', name: 'Google Drive' },
+            { id: 'onedrive', name: 'OneDrive' }
+        ];
+
+        this._counters = {};
+        this.disks = [];
+
+        // adapters are per-disk now: key is diskId (e.g. google-1), plus a fallback per provider
+        this.adapters = {};
+
+        // create initial disk
+        this.addDisk('google');
+    }
+
+    listDisks() {
+        return this.disks;
+    }
+
+    getProviders() {
+        return this.providers;
+    }
+
+    addDisk(providerId, position = undefined) {
+        const prov = this.providers.find(p => p.id === providerId);
+        if (!prov) return null;
+
+        this._counters[providerId] = (this._counters[providerId] || 0) + 1;
+        const idx = this._counters[providerId];
+        const id = `${providerId}-${idx}`;
+        const name = `${prov.name} #${idx}`;
+        const disk = { id, name, type: 'disk', provider: providerId };
+
+        // Create adapter instance bound to this diskId so tokens are per-account.
+        if (providerId === 'google') {
+            this.adapters[id] = new GoogleProvider({ accountKey: id });
+        } else if (providerId === 'onedrive') {
+            this.adapters[id] = new OneDriveProvider({ accountKey: id });
+        }
+
+        if (typeof position === 'number' && position >= 0 && position <= this.disks.length) {
+            this.disks.splice(position, 0, disk);
+        } else {
+            this.disks.push(disk);
+        }
+
+        return disk;
+    }
+
+    removeDisk(diskId) {
+        const index = this.disks.findIndex(d => d.id === diskId);
+        if (index === -1) return -1;
+        this.disks.splice(index, 1);
+        try { delete this.adapters[diskId]; } catch { /* ignore */ }
+        return index;
+    }
+
+    async listFiles(disk, folderId = 'root', options = {}) {
+        if (!disk) return { items: [], nextPageToken: null };
+        const adapter = this.adapters[disk];
+
+        if (adapter && typeof adapter.listFiles === 'function') {
+            const res = await adapter.listFiles(folderId, options);
+            // normalize
+            if (Array.isArray(res)) {
+                return { items: res, nextPageToken: null };
+            }
+            if (res && typeof res === 'object' && Array.isArray(res.items)) {
+                return { items: res.items, nextPageToken: res.nextPageToken || null };
+            }
+            return { items: [], nextPageToken: null };
+        }
+
+        // fallback
+        const providerKey = disk.split('-')[0];
+        if (providerKey === 'google') {
+            return { items: googleMock.list(folderId), nextPageToken: null };
+        }
+
+        return { items: [], nextPageToken: null };
+    }
+
+    async listAllItems(options = {}) {
+        // Aggregates root listing of each disk. Used by UI "All drives" mode.
+        const pageSize = Number(options.pageSize || 200);
+
+        const disks = this.listDisks();
+        const results = await Promise.allSettled(
+            disks.map(async (d) => {
+                const res = await this.listFiles(d.id, 'root', { pageSize });
+                const items = (res && res.items) ? res.items : [];
+                // Tag each item with its disk so actions (rename/download) can route correctly.
+                return items.map(it => ({
+                    ...it,
+                    _diskId: d.id,
+                    _diskName: d.name
+                }));
+            })
+        );
+
+        const merged = [];
+        for (const r of results) {
+            if (r.status === 'fulfilled' && Array.isArray(r.value)) merged.push(...r.value);
+        }
+
+        return { items: merged, nextPageToken: null };
+    }
+
+    async listFolderTree(disk, folderId, options = {}) {
+        // Returns a flat list of files under folderId with relative path.
+        // [{ id, name, relPath, mimeType, size, modifiedTime }]
+        const maxItems = Number(options.maxItems || 5000);
+
+        const rootName = (options.rootName || 'folder').toString();
+        const out = [];
+
+        const listAllChildren = async (currentFolderId) => {
+            const all = [];
+            let pageToken = null;
+
+            while (true) {
+                const res = await this.listFiles(disk, currentFolderId, { pageSize: 200, pageToken });
+                const items = (res && res.items) ? res.items : [];
+                all.push(...items);
+                pageToken = res && res.nextPageToken ? res.nextPageToken : null;
+                if (!pageToken) break;
+                if (all.length >= maxItems) break;
+            }
+
+            return all;
+        };
+
+        const walk = async (currentFolderId, prefix) => {
+            if (out.length >= maxItems) return;
+
+            const items = await listAllChildren(currentFolderId);
+
+            for (const it of items) {
+                if (out.length >= maxItems) break;
+                if (it.type === 'folder') {
+                    await walk(it.id, pathJoin(prefix, it.name || 'folder'));
+                } else if (it.type === 'file') {
+                    out.push({
+                        id: it.id,
+                        name: it.name,
+                        mimeType: it.mimeType,
+                        size: it.size,
+                        modifiedTime: it.modifiedTime,
+                        relPath: pathJoin(prefix, it.name || 'file')
+                    });
+                }
+            }
+        };
+
+        await walk(folderId, rootName);
+        return out;
+    }
+
+    async download(disk, fileId) {
+        if (!disk) throw new Error('Missing disk');
+        const adapter = this.adapters[disk];
+        if (!adapter || typeof adapter.download !== 'function') {
+            throw new Error('Download is not supported for this provider');
+        }
+        return await adapter.download(fileId);
+    }
+
+    async downloadStream(disk, fileId) {
+        if (!disk) throw new Error('Missing disk');
+        const adapter = this.adapters[disk];
+
+        if (adapter && typeof adapter.downloadStream === 'function') {
+            return await adapter.downloadStream(fileId);
+        }
+
+        const dl = await this.download(disk, fileId);
+        const buf = Buffer.from(dl.base64, 'base64');
+        return {
+            name: dl.name,
+            mimeType: dl.mimeType,
+            size: buf.length,
+            stream: Readable.from(buf)
+        };
+    }
+
+    async rename(disk, itemId, newName) {
+        if (!disk) throw new Error('Missing disk');
+        const adapter = this.adapters[disk];
+        if (!adapter || typeof adapter.rename !== 'function') {
+            throw new Error('Rename is not supported for this provider');
+        }
+        return await adapter.rename(itemId, newName);
+    }
+
+    async providerStatus(providerId) {
+        // providerId here is diskId in this app (e.g., google-1)
+        const adapter = this.adapters[providerId];
+        if (adapter && typeof adapter.status === 'function') {
+            return await adapter.status();
+        }
+        return { connected: false, providerId };
+    }
+
+    async getDiskQuota(disk) {
+        if (!disk) throw new Error('Missing disk');
+        const adapter = this.adapters[disk];
+        if (!adapter || typeof adapter.getQuota !== 'function') {
+            return { total: undefined, used: undefined, remaining: undefined };
+        }
+        return await adapter.getQuota();
+    }
+
+    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream }) {
+        if (!disk) throw new Error('Missing disk');
+        const adapter = this.adapters[disk];
+        if (!adapter || typeof adapter.uploadStream !== 'function') {
+            throw new Error('Upload is not supported for this provider');
+        }
+        return await adapter.uploadStream({ folderId, name, mimeType, size, stream });
+    }
+
+    async deleteFile(disk, fileId) {
+        if (!disk) throw new Error('Missing disk');
+        const adapter = this.adapters[disk];
+        if (!adapter || typeof adapter.deleteFile !== 'function') {
+            throw new Error('Delete is not supported for this provider');
+        }
+        return await adapter.deleteFile(fileId);
+    }
+
+    async findDistributedManifestsInRoot(disk) {
+        // returns manifest items in root
+        const res = await this.listFiles(disk, 'root', { pageSize: 200 });
+        const items = (res && res.items) ? res.items : [];
+        return items.filter(it => (it.type === 'file') && (it.name || '').endsWith('.cloudly.manifest.json'));
+    }
+
+    async readJsonFile(disk, fileId) {
+        const dl = await this.download(disk, fileId);
+        const buf = Buffer.from(dl.base64, 'base64');
+        return JSON.parse(buf.toString('utf8'));
+    }
+
+    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, replicationFactor }) {
+
+        const R = (typeof replicationFactor === 'number' && replicationFactor >= 1) ? Math.min(replicationFactor, 2) : 2;
+
+        if (!Array.isArray(disks) || disks.length < (R === 1 ? 1 : 2)) {
+            throw new Error(R === 1 ? 'DISTRIBUTED_UPLOAD_REQUIRES_1_DISK' : 'DISTRIBUTED_UPLOAD_REQUIRES_2_DISKS');
+        }
+        if (typeof size !== 'number' || size <= 0) {
+            throw new Error('DISTRIBUTED_UPLOAD_REQUIRES_SIZE');
+        }
+
+        const objectId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+
+        const MAX_CHUNK = 32 * 1024 * 1024;
+        const MIN_CHUNK = 256 * 1024; 
+
+        const quotaEntries = await Promise.all(
+            disks.map(async (d) => {
+                const q = await this.getDiskQuota(d);
+                return { diskId: d, remaining: typeof q.remaining === 'number' ? q.remaining : Number.MAX_SAFE_INTEGER };
+            })
+        );
+
+        const getQuota = (diskId) => quotaEntries.find(x => x.diskId === diskId);
+
+        const chunks = [];
+        const createdFiles = []; 
+
+        const planMode = (placementPlan && placementPlan.mode === 'manual') ? 'manual' : 'auto';
+        const primaryBudgets = (planMode === 'manual' && placementPlan && placementPlan.primaryBudgets && typeof placementPlan.primaryBudgets === 'object')
+            ? { ...placementPlan.primaryBudgets }
+            : null;
+
+        const remainingPrimaryBudget = (diskId) => {
+            if (planMode !== 'manual') return Number.MAX_SAFE_INTEGER;
+            const v = primaryBudgets && Object.prototype.hasOwnProperty.call(primaryBudgets, diskId) ? Number(primaryBudgets[diskId]) : 0;
+            return Number.isFinite(v) ? Math.max(0, v) : 0;
+        };
+
+        const consumePrimaryBudget = (diskId, bytes) => {
+            if (planMode !== 'manual') return;
+            if (!primaryBudgets) return;
+            const cur = remainingPrimaryBudget(diskId);
+            primaryBudgets[diskId] = Math.max(0, cur - bytes);
+        };
+
+        // === R=2 disk pickers (existing logic) ===
+        const pickTwoDisksAuto = (needBytes) => {
+            const sorted = [...quotaEntries].sort((a, b) => (b.remaining || 0) - (a.remaining || 0));
+            const a = sorted[0];
+            const b = sorted[1];
+            if (!a || !b) throw new Error('DISTRIBUTED_UPLOAD_REQUIRES_2_DISKS');
+            if ((a.remaining || 0) < needBytes || (b.remaining || 0) < needBytes) {
+                throw new Error('Not enough space to place chunk replicas');
+            }
+            getQuota(a.diskId).remaining -= needBytes;
+            getQuota(b.diskId).remaining -= needBytes;
+            return [a.diskId, b.diskId];
+        };
+
+        const pickTwoDisksManual = (needBytes) => {
+            const candidatesA = quotaEntries
+                .map(q => ({ diskId: q.diskId, remaining: q.remaining || 0, budget: remainingPrimaryBudget(q.diskId) }))
+                .filter(x => x.remaining >= needBytes && x.budget >= needBytes)
+                .sort((x, y) => (y.budget - x.budget) || (y.remaining - x.remaining));
+
+            const a = candidatesA[0];
+            if (!a) {
+                return pickTwoDisksAuto(needBytes);
+            }
+
+            const candidatesB = quotaEntries
+                .filter(q => q.diskId !== a.diskId)
+                .map(q => ({ diskId: q.diskId, remaining: q.remaining || 0 }))
+                .filter(x => x.remaining >= needBytes)
+                .sort((x, y) => (y.remaining - x.remaining));
+
+            const b = candidatesB[0];
+            if (!b) throw new Error('Not enough space to place chunk replicas');
+
+            getQuota(a.diskId).remaining -= needBytes;
+            getQuota(b.diskId).remaining -= needBytes;
+            consumePrimaryBudget(a.diskId, needBytes);
+
+            return [a.diskId, b.diskId];
+        };
+
+        const maxReplicatedChunkThatCanFitNow = () => {
+            const sorted = [...quotaEntries].sort((a, b) => (b.remaining || 0) - (a.remaining || 0));
+            const a = sorted[0];
+            const b = sorted[1];
+            if (!a || !b) return 0;
+            return Math.max(0, Math.min(a.remaining || 0, b.remaining || 0));
+        };
+
+        // === R=1 disk pickers (new: single disk, no replica) ===
+        const pickOneDiskAuto = (needBytes) => {
+            const sorted = [...quotaEntries].sort((a, b) => (b.remaining || 0) - (a.remaining || 0));
+            const a = sorted[0];
+            if (!a) throw new Error('DISTRIBUTED_UPLOAD_REQUIRES_1_DISK');
+            if ((a.remaining || 0) < needBytes) {
+                throw new Error('Not enough space to place chunk');
+            }
+            getQuota(a.diskId).remaining -= needBytes;
+            return [a.diskId];
+        };
+
+        const maxSingleChunkThatCanFitNow = () => {
+            const sorted = [...quotaEntries].sort((a, b) => (b.remaining || 0) - (a.remaining || 0));
+            const a = sorted[0];
+            if (!a) return 0;
+            return Math.max(0, a.remaining || 0);
+        };
+
+        try {
+            let offset = 0;
+            let idx = 0;
+
+            while (offset < size) {
+                const remainingBytes = size - offset;
+
+                const fit = (R === 2) ? maxReplicatedChunkThatCanFitNow() : maxSingleChunkThatCanFitNow();
+                if (fit <= 0) throw new Error('Not enough combined free space to continue distributed upload');
+
+                let partSize = Math.min(MAX_CHUNK, remainingBytes, fit);
+
+                if (partSize < MIN_CHUNK && remainingBytes > MIN_CHUNK) {
+                    throw new Error('Not enough space to place minimum chunk' + (R === 2 ? ' replicas' : ''));
+                }
+
+                const tail = remainingBytes - partSize;
+                if (tail > 0 && tail < MIN_CHUNK) {
+                    const tryBigger = partSize + tail;
+                    if (tryBigger <= fit && tryBigger <= MAX_CHUNK) {
+                        partSize = tryBigger;
+                    }
+                }
+
+                const start = offset;
+                const end = Math.min(size - 1, start + partSize - 1);
+                partSize = end - start + 1;
+
+                const partName = `${name}.cloudly.part-${String(idx).padStart(5, '0')}`;
+
+                const buf = await streamToBuffer(createChunkStream(start, end), partSize);
+                const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
+
+                if (R === 2) {
+                    // Replicated mode: upload to 2 disks
+                    const [diskA, diskB] = (planMode === 'manual')
+                        ? pickTwoDisksManual(partSize)
+                        : pickTwoDisksAuto(partSize);
+
+                    const upA = await this.uploadStream(diskA, {
+                        folderId: 'root',
+                        name: partName,
+                        mimeType: 'application/octet-stream',
+                        size: partSize,
+                        stream: Readable.from(buf)
+                    });
+                    createdFiles.push({ diskId: diskA, fileId: upA.id });
+
+                    const upB = await this.uploadStream(diskB, {
+                        folderId: 'root',
+                        name: partName + '.replica',
+                        mimeType: 'application/octet-stream',
+                        size: partSize,
+                        stream: Readable.from(buf)
+                    });
+                    createdFiles.push({ diskId: diskB, fileId: upB.id });
+
+                    chunks.push({
+                        idx,
+                        start,
+                        end,
+                        size: partSize,
+                        sha256,
+                        replicas: [
+                            { diskId: diskA, providerFileId: upA.id, name: upA.name },
+                            { diskId: diskB, providerFileId: upB.id, name: upB.name }
+                        ]
+                    });
+                } else {
+                    // No-replica mode (R=1): upload to 1 disk only
+                    const [diskA] = pickOneDiskAuto(partSize);
+
+                    const upA = await this.uploadStream(diskA, {
+                        folderId: 'root',
+                        name: partName,
+                        mimeType: 'application/octet-stream',
+                        size: partSize,
+                        stream: Readable.from(buf)
+                    });
+                    createdFiles.push({ diskId: diskA, fileId: upA.id });
+
+                    chunks.push({
+                        idx,
+                        start,
+                        end,
+                        size: partSize,
+                        sha256,
+                        replicas: [
+                            { diskId: diskA, providerFileId: upA.id, name: upA.name }
+                        ]
+                    });
+                }
+
+                offset = end + 1;
+                idx++;
+            }
+
+            const manifest = {
+                schema: 'cloudly.distributed.v1',
+                objectId,
+                filename: name,
+                mimeType: mimeType || 'application/octet-stream',
+                size,
+                chunkSize: MAX_CHUNK,
+                replicationFactor: R,
+                chunks
+            };
+
+            const manifestName = `${name}.cloudly.manifest.json`;
+            const manifestBody = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
+
+            // Only place manifest on disks that actually contain at least one chunk replica.
+            // Variant A: also place manifest on targetDiskId (if provided) so the file is visible there.
+            const usedDiskIds = new Set();
+            for (const ch of chunks) {
+                for (const r of (ch.replicas || [])) {
+                    if (r && r.diskId) usedDiskIds.add(r.diskId);
+                }
+            }
+            if (targetDiskId && disks.includes(targetDiskId)) {
+                usedDiskIds.add(targetDiskId);
+            }
+
+            const replicas = [];
+            for (const d of [...usedDiskIds]) {
+                const up = await this.uploadStream(d, {
+                    folderId: 'root',
+                    name: manifestName,
+                    mimeType: 'application/json',
+                    size: manifestBody.length,
+                    stream: Readable.from(manifestBody)
+                });
+                createdFiles.push({ diskId: d, fileId: up.id });
+                replicas.push({ diskId: d, manifestFileId: up.id });
+            }
+
+            return {
+                ok: true,
+                type: 'distributed',
+                replicationFactor: R,
+                manifest: { name: manifestName, objectId, replicas },
+                chunks
+            };
+        } catch (e) {
+            await Promise.allSettled(createdFiles.map(f => this.deleteFile(f.diskId, f.fileId)));
+            throw e;
+        }
+    }
+
+    async loadManifestByFileId(disk, fileId) {
+        const json = await this.readJsonFile(disk, fileId);
+        if (!json || json.schema !== 'cloudly.distributed.v1') {
+            throw new Error('NOT_A_CLOUDLY_MANIFEST');
+        }
+        return json;
+    }
+
+    async reconstructDistributedToFile(manifest, outPath, { onChunk } = {}) {
+        const fs = require('fs');
+        const out = fs.createWriteStream(outPath);
+
+        const writeChunkFromStream = async (stream) => {
+            await new Promise((resolve, reject) => {
+                stream.on('error', reject);
+                out.on('error', reject);
+                stream.on('end', resolve);
+                stream.pipe(out, { end: false });
+            });
+        };
+
+        for (const ch of (manifest.chunks || [])) {
+            if (onChunk) onChunk(ch);
+
+            const expected = ch.sha256 || null;
+            let ok = false;
+            let lastErr = null;
+
+            for (const r of (ch.replicas || [])) {
+                try {
+                    const res = await this.downloadStream(r.diskId, r.providerFileId);
+                    const nodeStream = res.stream;
+
+                    // optional sha256 verify while streaming
+                    const hasher = expected ? crypto.createHash('sha256') : null;
+                    const { Transform } = require('stream');
+                    const tap = new Transform({
+                        transform(chunk, _enc, cb) {
+                            try { if (hasher) hasher.update(chunk); } catch { /* ignore */ }
+                            cb(null, chunk);
+                        }
+                    });
+
+                    await writeChunkFromStream(nodeStream.pipe(tap));
+
+                    if (expected && hasher) {
+                        const got = hasher.digest('hex');
+                        if (got !== expected) {
+                            throw new Error(`CHUNK_HASH_MISMATCH idx=${ch.idx}`);
+                        }
+                    }
+
+                    ok = true;
+                    break;
+                } catch (e) {
+                    lastErr = e;
+                }
+            }
+
+            if (!ok) {
+                out.destroy();
+                const errMsg = lastErr ? lastErr.message : '';
+                throw new Error(`CHUNK_MISSING: Chunk ${ch.idx + 1} could not be downloaded. It may have been deleted from the cloud. Details: ${errMsg}`);
+            }
+        }
+
+        out.end();
+        await new Promise((resolve, reject) => {
+            out.on('close', resolve);
+            out.on('error', reject);
+        });
+
+        return true;
+    }
+
+    async deleteItem(disk, itemId) {
+        // Simple delete: for regular file/folder (folder delete may not be supported by providers yet)
+        return await this.deleteFile(disk, itemId);
+    }
+
+    async deleteDistributedByManifestFileId(disk, manifestFileId) {
+        // Loads manifest from the disk where user clicked, then deletes:
+        // - all chunk replicas referenced in manifest
+        // - all manifest replicas (best-effort)
+        const manifest = await this.loadManifestByFileId(disk, manifestFileId);
+
+        const targets = [];
+        for (const ch of (manifest.chunks || [])) {
+            for (const r of (ch.replicas || [])) {
+                if (!r || !r.diskId || !r.providerFileId) continue;
+                targets.push({ diskId: r.diskId, fileId: r.providerFileId });
+            }
+        }
+
+        // Delete manifest replicas if present. We don't store them in manifest itself; best-effort: also delete the clicked manifest fileId.
+        targets.push({ diskId: disk, fileId: manifestFileId });
+
+        // Best-effort remove possible copies of manifest on other disks by name.
+        const manifestName = `${manifest.filename}.cloudly.manifest.json`;
+        for (const d of this.listDisks().map(x => x.id)) {
+            try {
+                const files = await this.listFiles(d, 'root', { pageSize: 200 });
+                const items = (files && files.items) ? files.items : [];
+                for (const it of items) {
+                    if (it.type === 'file' && it.name === manifestName) {
+                        targets.push({ diskId: d, fileId: it.id });
+                    }
+                }
+            } catch {
+                // ignore
+            }
+        }
+
+        // Deduplicate
+        const uniq = new Map();
+        for (const t of targets) {
+            const k = `${t.diskId}:${t.fileId}`;
+            if (!uniq.has(k)) uniq.set(k, t);
+        }
+
+        const results = await Promise.allSettled(
+            [...uniq.values()].map(t => this.deleteFile(t.diskId, t.fileId))
+        );
+
+        const ok = results.some(r => r.status === 'fulfilled');
+        return { ok, deleted: [...uniq.values()].length };
+    }
+
+    async listAllFilesRecursive(disk, options = {}) {
+        // Returns flat list of files across all folders starting from root.
+        // NOTE: bounded by maxItems to avoid runaway API usage.
+        const maxItems = Number(options.maxItems || 5000);
+        const shouldCancel = typeof options.shouldCancel === 'function' ? options.shouldCancel : (() => false);
+        const onCount = typeof options.onCount === 'function' ? options.onCount : (() => {});
+
+        const out = [];
+
+        const throwIfCanceled = () => {
+            if (shouldCancel()) throw new Error('CANCELED');
+        };
+
+        const listAllChildren = async (folderId) => {
+            const all = [];
+            let pageToken = null;
+            while (true) {
+                throwIfCanceled();
+                const res = await this.listFiles(disk, folderId, { pageSize: 200, pageToken });
+                const items = (res && res.items) ? res.items : [];
+                all.push(...items);
+                pageToken = res && res.nextPageToken ? res.nextPageToken : null;
+                if (!pageToken) break;
+                if (all.length >= maxItems) break;
+            }
+            return all;
+        };
+
+        const walk = async (folderId, prefix) => {
+            throwIfCanceled();
+            if (out.length >= maxItems) return;
+            const items = await listAllChildren(folderId);
+
+            for (const it of items) {
+                throwIfCanceled();
+                if (out.length >= maxItems) break;
+                if (it.type === 'folder') {
+                    await walk(it.id, pathJoin(prefix, it.name || 'folder'));
+                } else if (it.type === 'file') {
+                    out.push({
+                        ...it,
+                        _diskId: disk,
+                        _path: pathJoin(prefix, it.name || 'file')
+                    });
+                    if (out.length % 50 === 0) {
+                        try { onCount(out.length); } catch { /* ignore */ }
+                    }
+                }
+            }
+        };
+
+        await walk('root', 'Root');
+        try { onCount(out.length); } catch { /* ignore */ }
+        return out;
+    }
+
+    _isInternalCloudlyName(name) {
+        const n = (name || '').toString();
+        return n.includes('.cloudly.part-') || n.endsWith('.replica') || n.endsWith('.cloudly.manifest.json');
+    }
+
+    async _sha256OfRemoteFile(disk, fileId) {
+        const res = await this.downloadStream(disk, fileId);
+        const stream = res && res.stream ? res.stream : null;
+        if (!stream) throw new Error('Missing stream');
+
+        const hasher = crypto.createHash('sha256');
+        for await (const chunk of stream) {
+            hasher.update(chunk);
+        }
+        return hasher.digest('hex');
+    }
+
+    async findDuplicatesAllDisks(options = {}, runtime = {}) {
+        // options:
+        // - mode: 'quick' | 'deep'
+        // - maxItemsPerDisk: number (default 5000)
+        // runtime:
+        // - isCanceled(): boolean
+        // - onProgress(payload)
+
+        const mode = (options.mode || 'quick').toString();
+        const maxItemsPerDisk = Number(options.maxItemsPerDisk || 5000);
+
+        const isCanceled = typeof runtime.isCanceled === 'function' ? runtime.isCanceled : (() => false);
+        const onProgress = typeof runtime.onProgress === 'function' ? runtime.onProgress : (() => {});
+
+        const throwIfCanceled = () => {
+            if (isCanceled()) throw new Error('CANCELED');
+        };
+
+        throwIfCanceled();
+
+        const diskIds = this.listDisks().map(d => d.id);
+
+        let totalFilesSeen = 0;
+        onProgress({ label: 'I18N:scan.scanningFiles', fileIndex: 0, totalFiles: 1 });
+
+        const allFiles = [];
+
+        // List per disk sequentially so we can honor cancellation.
+        for (let i = 0; i < diskIds.length; i++) {
+            throwIfCanceled();
+            const d = diskIds[i];
+
+            // Show coarse progress by disk, but keep progress bar meaningful by using growing counts.
+            onProgress({
+                label: `I18N:scan.scanningFilesN/${i + 1}/${diskIds.length}`,
+                fileIndex: Math.max(1, totalFilesSeen),
+                totalFiles: Math.max(1, totalFilesSeen + 1)
+            });
+
+            try {
+                const list = await this.listAllFilesRecursive(d, {
+                    maxItems: maxItemsPerDisk,
+                    shouldCancel: isCanceled,
+                    onCount: (count) => {
+                        // Update UI with number of files discovered so far.
+                        // Use fileIndex/totalFiles as a moving target to avoid 100% jumps.
+                        totalFilesSeen = allFiles.length + count;
+                        onProgress({
+                            label: `I18N:scan.scanningFilesN/${i + 1}/${diskIds.length}`,
+                            fileIndex: totalFilesSeen,
+                            totalFiles: Math.max(totalFilesSeen + 1, 2)
+                        });
+                    }
+                });
+
+                for (const f of (list || [])) {
+                    if (!f || f.type !== 'file') continue;
+                    if (this._isInternalCloudlyName(f.name)) continue;
+                    allFiles.push(f);
+                }
+                totalFilesSeen = allFiles.length;
+                onProgress({
+                    label: `I18N:scan.scanningFilesN/${i + 1}/${diskIds.length}`,
+                    fileIndex: totalFilesSeen,
+                    totalFiles: Math.max(totalFilesSeen + 1, 2)
+                });
+            } catch (e) {
+                if (String(e.message || e).includes('CANCELED')) throw e;
+                // ignore disk errors during scan
+            }
+        }
+
+        throwIfCanceled();
+
+        onProgress({ label: 'I18N:scan.findingCandidates', fileIndex: 0, totalFiles: 1 });
+
+        const groupByNameSize = new Map();
+        for (const f of allFiles) {
+            throwIfCanceled();
+            const sizeKey = (typeof f.size === 'number' ? String(f.size) : 'na');
+            const key = `${(f.name || '').toString().toLowerCase()}|${sizeKey}`;
+            if (!groupByNameSize.has(key)) groupByNameSize.set(key, []);
+            groupByNameSize.get(key).push(f);
+        }
+
+        const candidates = [...groupByNameSize.entries()]
+            .filter(([, arr]) => Array.isArray(arr) && arr.length > 1)
+            .map(([key, arr]) => ({ key, items: arr }));
+
+        if (mode !== 'deep') {
+            return {
+                mode: 'quick',
+                groups: candidates.map(g => ({
+                    key: g.key,
+                    name: g.items[0] ? g.items[0].name : '',
+                    size: g.items[0] ? g.items[0].size : undefined,
+                    items: g.items.map(it => ({
+                        diskId: it._diskId,
+                        fileId: it.id,
+                        name: it.name,
+                        size: it.size,
+                        modifiedTime: it.modifiedTime,
+                        webViewLink: it.webViewLink,
+                        path: it._path
+                    }))
+                }))
+            };
+        }
+
+        // Deep mode: compute sha256 for each candidate file and regroup by hash.
+        const totalToHash = candidates.reduce((a, g) => a + (g.items ? g.items.length : 0), 0);
+        let hashed = 0;
+
+        const hashGroups = new Map();
+        for (const g of candidates) {
+            for (const it of (g.items || [])) {
+                throwIfCanceled();
+                const diskId = it._diskId;
+                const fileId = it.id;
+
+                hashed++;
+                onProgress({
+                    label: `I18N:scan.hashing/${it.name || 'file'}`,
+                    fileIndex: hashed,
+                    totalFiles: Math.max(1, totalToHash)
+                });
+
+                try {
+                    const sha256 = await this._sha256OfRemoteFile(diskId, fileId);
+                    const hk = `${sha256}|${g.key}`;
+                    if (!hashGroups.has(hk)) hashGroups.set(hk, { sha256, name: it.name, size: it.size, items: [] });
+                    hashGroups.get(hk).items.push({
+                        diskId,
+                        fileId,
+                        name: it.name,
+                        size: it.size,
+                        modifiedTime: it.modifiedTime,
+                        webViewLink: it.webViewLink,
+                        path: it._path
+                    });
+                } catch {
+                    // if hashing fails, skip this item in deep results
+                }
+            }
+        }
+
+        const groups = [...hashGroups.values()].filter(g => g.items.length > 1);
+        return { mode: 'deep', groups };
+    }
+}
+
+async function streamToBuffer(stream, expectedBytes) {
+    const chunks = [];
+    let total = 0;
+    for await (const chunk of stream) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        chunks.push(buf);
+        total += buf.length;
+        if (typeof expectedBytes === 'number' && total > expectedBytes) {
+            throw new Error('CHUNK_TOO_LARGE');
+        }
+    }
+    return Buffer.concat(chunks, total);
+}
+
+function pathJoin(a, b) {
+    const left = (a || '').replace(/[\\/]+$/g, '');
+    const right = (b || '').replace(/^[\\/]+/g, '');
+    return left ? `${left}/${right}` : right;
+}
+
+module.exports = { VirtualFS };
