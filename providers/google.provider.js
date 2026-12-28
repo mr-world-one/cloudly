@@ -54,6 +54,11 @@ class GoogleProvider extends CloudProvider {
 
         this.tokenStore = new TokenStore();
 
+        // Bumped by disconnect() and by a completed sign-in: a code exchange that started
+        // before must not save its token afterwards (it would reconnect a disconnected or
+        // removed disk, or overwrite the newly connected account).
+        this._authEpoch = 0;
+
         // accountKey identifies a specific connected account instance (e.g., google-1, google-2)
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
 
@@ -397,6 +402,7 @@ class GoogleProvider extends CloudProvider {
         this._ensureConfigured();
         const code = params && params.code;
         if (!code) throw new Error('Missing "code"');
+        const epoch = this._authEpoch;
 
         // If state is present, ensure this callback is for this disk/account.
         const incomingState = params && params.state ? String(params.state) : '';
@@ -411,11 +417,18 @@ class GoogleProvider extends CloudProvider {
         }
 
         const { tokens } = await this.oauth2.getToken(code);
+        if (epoch !== this._authEpoch) {
+            const err = new Error('OAUTH_SUPERSEDED: the disk was disconnected, removed or signed in again while this sign-in was finishing; nothing was saved.');
+            err.code = 'OAUTH_SUPERSEDED';
+            throw err;
+        }
+        this._authEpoch++;
         this.tokenStore.write(this.id, this.accountKey, tokens);
         return { ok: true };
     }
 
     async disconnect() {
+        this._authEpoch++;
         this.tokenStore.delete(this.id, this.accountKey);
         return true;
     }

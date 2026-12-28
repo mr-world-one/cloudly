@@ -152,10 +152,12 @@ class VirtualFS {
 
     // Removing a disk disconnects its account (deletes the saved token). Otherwise the token
     // would bring the disk back on the next launch (CL-006). The token goes first: if that
-    // fails, the disk stays as it was.
+    // fails, the disk stays as it was. (If only the save fails afterwards, the disk stays
+    // listed but disconnected, and removing it again finishes the job.)
     async removeDisk(diskId) {
         const index = this.disks.findIndex(d => d.id === diskId);
         if (index === -1) return -1;
+        if (this.diskStore) this.diskStore.assertWritable(); // do not disconnect for a removal that cannot be saved
 
         const adapter = this.adapters[diskId];
         if (adapter && typeof adapter.disconnect === 'function') await adapter.disconnect();

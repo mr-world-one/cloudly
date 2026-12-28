@@ -1183,6 +1183,36 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // After a disk was removed: leave it if it is open (also inside All Drives) and drop
+    // history entries that point at it, so Back/Forward cannot open a removed disk.
+    async function forgetRemovedDisk(diskId) {
+        const usesDisk = (snap) => !!snap && (snap.diskId === diskId
+            || (snap.diskId === ALL_DRIVES_ID && !!snap.allCtx && snap.allCtx.activeDiskId === diskId));
+
+        if (usesDisk(snapshot())) {
+            if (state.diskId === ALL_DRIVES_ID) {
+                state.allCtx = { activeDiskId: null, diskName: null, folderStack: [] }; // back to the overview
+            } else {
+                state.diskId = null;
+                state.folderStack = [];
+            }
+            state.search = '';
+            if (searchInput) searchInput.value = '';
+            resetSelection();
+            state.history = [];
+            state.historyIndex = -1;
+            if (state.diskId) pushHistory();
+        } else {
+            const current = state.history[state.historyIndex];
+            state.history = state.history.filter(s => !usesDisk(s));
+            state.historyIndex = current ? state.history.indexOf(current) : -1;
+            if (state.historyIndex === -1) state.history = [];
+        }
+        updateNavButtons();
+        // The All Drives overview lists files of every disk: refresh it without the removed one.
+        if (!state.diskId || state.diskId === ALL_DRIVES_ID) await loadFolder();
+    }
+
     async function loadDrives() {
         const disks = await window.api.listDisks();
         const aliasRes = (window.api && typeof window.api.getDiskAliases === 'function') ? await window.api.getDiskAliases() : null;
@@ -1206,6 +1236,7 @@ document.addEventListener('DOMContentLoaded', () => {
         allActions.className = 'actions';
         allNode.appendChild(allTitle);
         allNode.appendChild(allActions);
+        if (state.diskId === ALL_DRIVES_ID) allNode.classList.add('selected');
 
         allNode.addEventListener('click', async () => {
             for (const n of tree.querySelectorAll('.node')) n.classList.remove('selected');
@@ -1333,24 +1364,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     await loadDrives();
                     return;
                 }
-                if (state.diskId === disk.id) {
-                    state.diskId = null;
-                    state.folderStack = [];
-                    state.history = [];
-                    state.historyIndex = -1;
-                    state.search = '';
-                    if (searchInput) searchInput.value = '';
-                    resetSelection();
-                    renderTable([]);
-                    renderDetails(null);
-                    updateNavButtons();
-                }
+                await forgetRemovedDisk(disk.id);
                 await loadDrives();
             });
             actions.appendChild(btnRemove);
 
             node.appendChild(title);
             node.appendChild(actions);
+            if (state.diskId === disk.id) node.classList.add('selected');
 
             node.addEventListener('click', async () => {
                 for (const n of tree.querySelectorAll('.node')) n.classList.remove('selected');
@@ -1435,13 +1456,16 @@ document.addEventListener('DOMContentLoaded', () => {
             } catch { /* fall back to the default name */ }
             // Removing a disk also disconnects its account (CL-006).
             if (!iConfirm(t('confirmRemoveDisk', label))) return;
+            let removed = false;
             try {
                 await window.api.removeDisk(last.id);
+                removed = true;
             } catch (err) {
                 console.error(err);
                 setStatus(t('error'));
                 iAlert(friendlyError(err));
             }
+            if (removed) await forgetRemovedDisk(last.id);
             await loadDrives();
         });
     }

@@ -13,7 +13,7 @@ const fs = require('fs');
 const path = require('path');
 
 const VERSION = 1;
-const RENAME_RETRY_DELAYS_MS = [20, 40, 80, 160, 320, 640];
+const RETRY_DELAYS_MS = [20, 40, 80, 160, 320, 640];
 
 function sleepSync(ms) {
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -51,16 +51,15 @@ function validate(raw, providerIds) {
     return { disks, counters };
 }
 
-function renameSyncWithRetry(from, to) {
+// Windows: antivirus or the search indexer can hold the file for a moment.
+function withRetry(fn) {
     for (let attempt = 0; ; attempt++) {
         try {
-            fs.renameSync(from, to);
-            return;
+            return fn();
         } catch (e) {
-            // Windows: antivirus or the search indexer can hold the target for a moment.
             const transient = e && (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY');
-            if (!transient || attempt >= RENAME_RETRY_DELAYS_MS.length) throw e;
-            sleepSync(RENAME_RETRY_DELAYS_MS[attempt]);
+            if (!transient || attempt >= RETRY_DELAYS_MS.length) throw e;
+            sleepSync(RETRY_DELAYS_MS[attempt]);
         }
     }
 }
@@ -69,6 +68,9 @@ class DiskStore {
     constructor(filePath) {
         if (!filePath) throw new Error('DiskStore needs a file path');
         this.filePath = filePath;
+        // Set when the file exists but could not be read: saving would then overwrite a list
+        // we never saw (order, disconnected disks, id counters), so save() refuses.
+        this.unreadable = null;
     }
 
     // Returns { state: { disks, counters } | null, problem: string | null }.
@@ -77,14 +79,15 @@ class DiskStore {
     load(providerIds) {
         let text;
         try {
-            text = fs.readFileSync(this.filePath, 'utf8');
+            text = withRetry(() => fs.readFileSync(this.filePath, 'utf8'));
         } catch (e) {
             if (e && e.code === 'ENOENT') return { state: null, problem: null };
-            return { state: null, problem: `cannot read ${path.basename(this.filePath)}: ${e && e.message}` };
+            this.unreadable = `cannot read ${path.basename(this.filePath)}: ${e && e.message}`;
+            return { state: null, problem: this.unreadable };
         }
 
         try {
-            return { state: validate(JSON.parse(text.replace(/^﻿/, '')), providerIds), problem: null };
+            return { state: validate(JSON.parse(text.replace(/^\uFEFF/, '')), providerIds), problem: null };
         } catch (e) {
             const backup = `${this.filePath}.corrupt-${Date.now()}`;
             let kept = '';
@@ -97,7 +100,17 @@ class DiskStore {
     }
 
     // Writes the whole list atomically: temp file, fsync, rename over the old file.
+    // Throws if save() would refuse; lets callers check before they change anything else.
+    assertWritable() {
+        if (this.unreadable) {
+            const err = new Error(`DISK_LIST_UNREADABLE: the saved disk list could not be read at start-up (${this.unreadable}), so it is not overwritten. Restart Cloudly.`);
+            err.code = 'DISK_LIST_UNREADABLE';
+            throw err;
+        }
+    }
+
     save({ disks, counters }) {
+        this.assertWritable();
         const body = JSON.stringify({
             version: VERSION,
             counters,
@@ -109,12 +122,12 @@ class DiskStore {
         try {
             const fd = fs.openSync(tmp, 'w');
             try {
-                fs.writeSync(fd, body, 0, 'utf8');
+                fs.writeFileSync(fd, body, 'utf8'); // loops until every byte is written
                 fs.fsyncSync(fd);
             } finally {
                 fs.closeSync(fd);
             }
-            renameSyncWithRetry(tmp, this.filePath);
+            withRetry(() => fs.renameSync(tmp, this.filePath));
         } catch (e) {
             try { fs.unlinkSync(tmp); } catch { /* already gone */ }
             throw e;

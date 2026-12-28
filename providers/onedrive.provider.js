@@ -145,10 +145,21 @@ function cancelUploadSession(uploadUrl) {
         .catch(() => { /* ignore */ });
 }
 
+function signInSuperseded() {
+    const err = new Error('OAUTH_SUPERSEDED: the disk was disconnected, removed or signed in again while this sign-in was finishing; nothing was saved.');
+    err.code = 'OAUTH_SUPERSEDED';
+    return err;
+}
+
 class OneDriveProvider extends CloudProvider {
     constructor(options = {}) {
         super('onedrive', 'OneDrive', options);
         this.tokenStore = new TokenStore();
+
+        // Bumped by disconnect() and by a completed sign-in. A token request that started
+        // before (refresh, code exchange) must not save its answer afterwards: that would
+        // reconnect a disconnected or removed disk, or overwrite the newly connected account.
+        this._authEpoch = 0;
 
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
 
@@ -215,6 +226,7 @@ class OneDriveProvider extends CloudProvider {
 
     async _refreshToken(refreshToken) {
         this._ensureConfigured();
+        const epoch = this._authEpoch;
 
         const tokenUrl = `https://login.microsoftonline.com/${this.tenant}/oauth2/v2.0/token`;
 
@@ -238,6 +250,13 @@ class OneDriveProvider extends CloudProvider {
         }
 
         const json = await resp.json();
+        if (epoch !== this._authEpoch) {
+            // The operation that needed this token belongs to the account it started with;
+            // it must not go on with whatever account is connected now.
+            const err = new Error('AUTH_CHANGED: OneDrive was disconnected or signed in again while its sign-in was being refreshed. Try again.');
+            err.code = 'AUTH_CHANGED';
+            throw err;
+        }
         const toStore = {
             ...json,
             refresh_token: json.refresh_token || refreshToken,
@@ -651,6 +670,7 @@ class OneDriveProvider extends CloudProvider {
 
         const code = params && params.code;
         if (!code) throw new Error('Missing "code"');
+        const epoch = this._authEpoch;
 
         const incomingState = params && params.state ? String(params.state) : '';
         if (this.accountKey && incomingState) {
@@ -693,16 +713,19 @@ class OneDriveProvider extends CloudProvider {
         }
 
         const token = await resp.json();
+        if (epoch !== this._authEpoch) throw signInSuperseded();
         const toStore = {
             ...token,
             expires_at: token.expires_in ? (Date.now() + (Number(token.expires_in) * 1000)) : undefined
         };
+        this._authEpoch++;
         this._setToken(toStore);
         this._pkce = null;
         return { ok: true };
     }
 
     async disconnect() {
+        this._authEpoch++;
         this.tokenStore.delete(this.id, this.accountKey);
         this._pkce = null;
         return true;

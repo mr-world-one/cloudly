@@ -245,6 +245,9 @@ async function ensureOAuthServer() {
                         }
                     } else {
                         console.warn('[oauth] No adapter to complete auth for', { providerId, effectiveDiskId, targetDiskId });
+                        // Usually the disk was removed while its sign-in page was open. Say so in
+                        // the browser instead of showing a success page for a sign-in that went nowhere.
+                        throw new Error('OAUTH_NO_DISK: this Cloudly disk no longer exists (it was probably removed), so nothing was connected. Add a disk in Cloudly and connect it again.');
                     }
                 } catch (e) {
                     console.error('OAuth callback error', e);
