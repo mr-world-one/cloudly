@@ -384,5 +384,8 @@
     // apply once DOM is ready
     document.addEventListener('DOMContentLoaded', () => {
         applyI18nToDom();
+        // Shows that renderer scripts run (this used to be an inline script, which the CSP blocks).
+        const alive = document.getElementById('js-alive');
+        if (alive) alive.textContent = t('uiReady');
     });
 })();

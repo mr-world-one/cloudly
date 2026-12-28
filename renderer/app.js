@@ -281,6 +281,15 @@ document.addEventListener('DOMContentLoaded', () => {
         return `${val} ${units[u]}`;
     }
 
+    // Builds an element with plain-text content. Names of files and disks come from the cloud
+    // or from the user: they must only ever reach the page as text, never as markup (CL-009).
+    function makeEl(tag, className, text) {
+        const node = document.createElement(tag);
+        if (className) node.className = className;
+        if (text !== undefined && text !== null) node.textContent = String(text);
+        return node;
+    }
+
     function iconHtmlFor(item) {
         const kind = item.type === 'folder' ? 'folder' : (item.type === 'disk' ? 'disk' : 'file');
         const common = 'width="16" height="16" viewBox="0 0 16 16" fill="none" xmlns="http://www.w3.org/2000/svg"';
@@ -796,20 +805,28 @@ document.addEventListener('DOMContentLoaded', () => {
         const stop = (e) => { try { e.stopPropagation(); } catch { /* ignore */ } };
         menu.addEventListener('pointerdown', stop, true);
 
-        menu.innerHTML = `
-            <div class="colmenu-title">${label}</div>
-            <div class="colmenu-row">
-                <label>${t('order')}</label>
-                <select id="colmenu-order">
-                    <option value="asc">${t('ascending')}</option>
-                    <option value="desc">${t('descending')}</option>
-                </select>
-            </div>
-            <div class="colmenu-actions">
-                <button id="colmenu-cancel" type="button">${t('cancel')}</button>
-                <button id="colmenu-apply" type="button" class="primary">${t('apply')}</button>
-            </div>
-        `;
+        {
+            const row = makeEl('div', 'colmenu-row');
+            const order = document.createElement('select');
+            order.id = 'colmenu-order';
+            for (const [value, text] of [['asc', t('ascending')], ['desc', t('descending')]]) {
+                const opt = makeEl('option', null, text);
+                opt.value = value;
+                order.appendChild(opt);
+            }
+            row.append(makeEl('label', null, t('order')), order);
+
+            const actions = makeEl('div', 'colmenu-actions');
+            const cancel = makeEl('button', null, t('cancel'));
+            cancel.id = 'colmenu-cancel';
+            cancel.type = 'button';
+            const apply = makeEl('button', 'primary', t('apply'));
+            apply.id = 'colmenu-apply';
+            apply.type = 'button';
+            actions.append(cancel, apply);
+
+            menu.append(makeEl('div', 'colmenu-title', label), row, actions);
+        }
 
         const pad = 8;
         const vw = window.innerWidth;
@@ -872,7 +889,9 @@ document.addEventListener('DOMContentLoaded', () => {
             th.classList.add('sortable');
 
             const label = th.textContent;
-            th.innerHTML = `<span class="th-wrap"><span class="th-label">${label}</span><span class="sort-ind"></span></span>`;
+            const wrap = makeEl('span', 'th-wrap');
+            wrap.append(makeEl('span', 'th-label', label), makeEl('span', 'sort-ind'));
+            th.replaceChildren(wrap);
 
             th.addEventListener('click', (e) => {
                 // If click originated from an open menu, ignore.
@@ -941,14 +960,19 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             const tdName = document.createElement('td');
-            const diskTag = it._diskName ? `<span class="muted" style="margin-left:8px;font-size:12px;">(${it._diskName})</span>` : '';
 
             // no per-row delete button; delete is available via right-click context menu
-            tdName.innerHTML = `
-                <span class="item-ico ${it.type}">${iconHtmlFor(it)}</span>
-                <span class="item-name">${it.name}</span>
-                ${diskTag}
-            `;
+            // The name and the disk alias are text (CL-009); only the icon is markup, and it is
+            // a fixed SVG without any item data in it.
+            const ico = makeEl('span', `item-ico ${it.type === 'folder' ? 'folder' : 'file'}`);
+            ico.innerHTML = iconHtmlFor(it);
+            tdName.append(ico, ' ', makeEl('span', 'item-name', it.name));
+            if (it._diskName) {
+                const diskTag = makeEl('span', 'muted', `(${it._diskName})`);
+                diskTag.style.marginLeft = '8px';
+                diskTag.style.fontSize = '12px';
+                tdName.append(' ', diskTag);
+            }
 
             const tdType = document.createElement('td');
             tdType.textContent = typeLabel(it.type);
@@ -1632,7 +1656,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const h = document.createElement('div');
             h.style.cssText = 'display:flex;align-items:baseline;justify-content:space-between;';
-            h.innerHTML = `<div style="font-weight:800;">${t('duplicatesTitle')}</div><div class="muted" style="font-size:12px;">${t('modeLabel', mode)}</div>`;
+            const hTitle = makeEl('div', null, t('duplicatesTitle'));
+            hTitle.style.fontWeight = '800';
+            const hMode = makeEl('div', 'muted', t('modeLabel', mode));
+            hMode.style.fontSize = '12px';
+            h.append(hTitle, hMode);
 
             const hint = document.createElement('div');
             hint.className = 'muted';

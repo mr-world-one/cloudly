@@ -13,6 +13,7 @@ const mime = require('mime-types');
 
 const { VirtualFS } = require('./services/vfs.service.js');
 const { TokenStore } = require('./services/token-store.js');
+const { lockToPage } = require('./services/window-guard.js');
 const { startOAuthCallbackServer } = require('./services/oauth-callback-server.js');
 const { getOAuthCallbackPort } = require('./services/config.js');
 const { toNodeReadable, chainStreams, createTransferWatchdog } = require('./services/stream-utils.js');
@@ -289,7 +290,8 @@ function createWindow() {
         webPreferences: {
             preload: path.join(__dirname, "preload.js"),
             contextIsolation: true,
-            nodeIntegration: false
+            nodeIntegration: false,
+            sandbox: true // the default since Electron 20; stated so an upgrade cannot drop it
         }
     });
 
@@ -306,7 +308,10 @@ function createWindow() {
         }
     }
 
-    win.loadFile(path.join(__dirname, "renderer/index.html"));
+    // The window never leaves our page: other pages would get window.api from the preload (CL-009).
+    const pagePath = path.join(__dirname, "renderer/index.html");
+    lockToPage(win.webContents, pagePath);
+    win.loadFile(pagePath);
 
     win.once('ready-to-show', () => {
         console.log('window ready-to-show');
