@@ -731,7 +731,11 @@ class OneDriveProvider extends CloudProvider {
         return true;
     }
 
-    async deleteFile(fileId) {
+    // Graph docs: DELETE moves the item to the OneDrive recycle bin, it is not erased (CL-008).
+    // `permanent` is accepted for the same interface as Google but not acted on: the docs of
+    // permanentDelete do not say that it works for personal accounts, so leftovers of a failed
+    // upload also go to the recycle bin.
+    async deleteFile(fileId, { permanent = false } = {}) { // eslint-disable-line no-unused-vars
         this._ensureConfigured();
         const accessToken = await this._getAccessToken();
 

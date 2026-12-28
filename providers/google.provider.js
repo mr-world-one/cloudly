@@ -41,6 +41,12 @@ function isInsufficientPermissions(err) {
     return msg.includes('Insufficient Permission') || reason === 'insufficientPermissions';
 }
 
+function isInsufficientFilePermissions(err) {
+    const apiError = err && err.response && err.response.data && err.response.data.error;
+    const lists = [err && err.errors, apiError && apiError.errors].filter(Array.isArray);
+    return lists.some(list => list.some(x => x && x.reason === 'insufficientFilePermissions'));
+}
+
 function isInvalidGrant(err) {
     const msg = err && err.message ? String(err.message).toLowerCase() : '';
     const respData = err && err.response && err.response.data;
@@ -360,15 +366,38 @@ class GoogleProvider extends CloudProvider {
         }
     }
 
-    async deleteFile(fileId) {
+    // Moves the item (a folder with everything in it) to the Google Drive trash, where the
+    // user can restore it; Drive empties the trash after 30 days (CL-008). files.delete would
+    // erase it for good without the trash, so it is used only with permanent: true, for
+    // Cloudly's own leftovers such as the parts of a failed upload.
+    async deleteFile(fileId, { permanent = false } = {}) {
         this._ensureConfigured();
         this._ensureConnected();
 
         try {
             const drive = this._drive();
-            await drive.files.delete({ fileId });
+            if (permanent) {
+                await drive.files.delete({ fileId });
+                return true;
+            }
+            const res = await drive.files.update({
+                fileId,
+                requestBody: { trashed: true },
+                fields: 'id,trashed'
+            });
+            if (!res || !res.data || res.data.trashed !== true) {
+                throw new Error(`Google Drive did not move ${fileId} to the trash`);
+            }
             return true;
         } catch (err) {
+            if (!permanent && isInsufficientFilePermissions(err)) {
+                // Drive docs: only the owner can trash a file.
+                const e = new Error('GOOGLE_TRASH_NOT_ALLOWED: only the owner of this file can move it to the trash (it is shared with this account by someone else).');
+                e.code = 'GOOGLE_TRASH_NOT_ALLOWED';
+                e.status = 403;
+                e.cause = err;
+                throw e;
+            }
             this._handleAuthError(err);
         }
     }

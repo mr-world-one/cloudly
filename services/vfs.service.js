@@ -337,13 +337,16 @@ class VirtualFS {
         return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior });
     }
 
-    async deleteFile(disk, fileId) {
+    // Moves the item to the trash of its cloud, where the user can restore it (CL-008).
+    // permanent: true erases it for good where the provider can (Google); use it only for
+    // Cloudly's own leftovers that the user never saw, e.g. the parts of a failed upload.
+    async deleteFile(disk, fileId, { permanent = false } = {}) {
         if (!disk) throw new Error('Missing disk');
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.deleteFile !== 'function') {
             throw new Error('Delete is not supported for this provider');
         }
-        return await adapter.deleteFile(fileId);
+        return await adapter.deleteFile(fileId, { permanent });
     }
 
     async findDistributedManifestsInRoot(disk) {
@@ -623,7 +626,8 @@ class VirtualFS {
                 chunks
             };
         } catch (e) {
-            await Promise.allSettled(createdFiles.map(f => this.deleteFile(f.diskId, f.fileId)));
+            // Leftovers of this failed upload: erased, not put in the user's trash.
+            await Promise.allSettled(createdFiles.map(f => this.deleteFile(f.diskId, f.fileId, { permanent: true })));
             throw e;
         }
     }
@@ -761,7 +765,7 @@ class VirtualFS {
     }
 
     async deleteItem(disk, itemId) {
-        // Simple delete: for regular file/folder (folder delete may not be supported by providers yet)
+        // A regular file or folder, deleted by the user: it goes to the trash of its cloud.
         return await this.deleteFile(disk, itemId);
     }
 
@@ -772,6 +776,8 @@ class VirtualFS {
         // Parts are deleted first; if any part cannot be deleted, all manifests are kept so
         // the file stays visible and the user can retry (otherwise the remaining parts would
         // become invisible orphans). A part or manifest that is already gone counts as deleted.
+        // Everything goes to the trash of its cloud (CL-008): restoring the parts and the
+        // manifests from the trash brings the file back.
         const manifest = await this.loadManifestByFileId(disk, manifestFileId);
         const objectId = manifest.objectId || null;
 

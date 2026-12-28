@@ -97,8 +97,9 @@
             // Delete
             deleting: 'Deleting...',
             deleteFailed: 'Delete failed',
-            confirmDelete: 'Delete "{0}"?',
-            confirmDeleteDistributed: 'Delete distributed file "{0}" (all parts)?',
+            movedToTrash: 'Moved to the trash of its cloud: {0}',
+            confirmDelete: 'Delete "{0}"? It goes to the trash of its cloud, where it can be restored.',
+            confirmDeleteDistributed: 'Delete distributed file "{0}"? All its parts go to the trash of their clouds. To get the file back, restore its parts and manifests in every cloud.',
             confirmRemoveDisk: 'Remove disk "{0}"? Its account will be disconnected from Cloudly; files in the cloud are not touched. Distributed files with parts on this disk will not open without it.',
 
             // Duplicates
@@ -115,7 +116,7 @@
             modeLabel: 'Mode: {0}',
             deleteThisCopy: 'Delete this copy',
             keepOneCopy: 'You must keep at least one copy',
-            deleteConfirm: 'Delete this copy?\nDisk: {0}\nPath: {1}',
+            deleteConfirm: 'Delete this copy?\nDisk: {0}\nPath: {1}\nIt goes to the trash of its cloud.',
             close: 'Close',
 
             // Misc UI strings still present in DOM/attributes
@@ -246,8 +247,9 @@
             // Delete
             deleting: 'Видалення...',
             deleteFailed: 'Не вдалося видалити',
-            confirmDelete: 'Видалити «{0}»?',
-            confirmDeleteDistributed: 'Видалити розподілений файл «{0}» (усі частини)?',
+            movedToTrash: 'Переміщено в кошик хмари: {0}',
+            confirmDelete: 'Видалити «{0}»? Видалене потрапить у кошик хмари, звідти його можна відновити.',
+            confirmDeleteDistributed: 'Видалити розподілений файл «{0}»? Усі його частини потраплять у кошики своїх хмар. Щоб повернути файл, відновіть його частини й маніфести в кожній хмарі.',
             confirmRemoveDisk: 'Видалити диск «{0}»? Його акаунт буде відключено від Cloudly; файли в хмарі не зачіпаються. Розподілені файли, частини яких лежать на цьому диску, без нього не відкриються.',
 
             // Duplicates
@@ -264,7 +266,7 @@
             modeLabel: 'Режим: {0}',
             deleteThisCopy: 'Видалити цю копію',
             keepOneCopy: 'Потрібно залишити щонайменше одну копію',
-            deleteConfirm: 'Видалити цю копію?\nДиск: {0}\nШлях: {1}',
+            deleteConfirm: 'Видалити цю копію?\nДиск: {0}\nШлях: {1}\nКопія потрапить у кошик хмари.',
             close: 'Закрити',
 
             // Misc UI strings still present in DOM/attributes

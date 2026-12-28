@@ -305,6 +305,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     async function doDelete(item) {
+        const name = item && item.name ? item.name : 'item';
         const disk = diskForItem(item);
         if (!disk) {
             iAlert(t('noDriveSelected'));
@@ -321,7 +322,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         await loadFolder();
-        setStatus(t('ready'));
+        setStatus(t('movedToTrash', name));
     }
 
     const ALL_DRIVES_ID = '__all__';
@@ -1715,8 +1716,8 @@ document.addEventListener('DOMContentLoaded', () => {
                                 showOverlay({ title: t('deleting'), subtitle: it.name || 'file', percent: undefined });
                                 await window.api.deleteItem(it.diskId, it.fileId);
                                 it._deleted = true;
-                                g.items = (g.items || {}).filter(x => x !== it);
-                                setStatus(t('ready'));
+                                g.items = (g.items || []).filter(x => x !== it);
+                                setStatus(t('movedToTrash', it.name || it.path || ''));
                                 hideOverlay();
                                 render();
                             } catch (err) {
