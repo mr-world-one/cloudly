@@ -54,6 +54,61 @@ async function readStreamToBuffer(stream, sizeLimitBytes) {
 
 const CONFLICT_BEHAVIORS = new Set(['rename', 'fail', 'replace']);
 
+// Upload session fragments. Graph docs: every range except the last MUST be a multiple of
+// 320 KiB, each request must be under 60 MiB, 5-10 MiB is recommended.
+const SESSION_FRAGMENT_BYTES = 32 * 320 * 1024; // 10 MiB
+const FRAGMENT_ATTEMPTS = 5;
+// Graph docs: retry connection interruptions and 5xx with exponential backoff; 429 is
+// Graph's throttling answer and carries Retry-After.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+
+function uploadError(code, message) {
+    const err = new Error(`${code}: ${message}`);
+    err.code = code;
+    return err;
+}
+
+// Retry-After is either seconds or an HTTP date. Returns ms, or NaN if absent or invalid.
+function parseRetryAfter(value) {
+    if (value === null || value === undefined || value === '') return NaN;
+    const s = String(value).trim();
+    if (/^\d+$/.test(s)) return Number(s) * 1000;
+    const at = Date.parse(s);
+    return Number.isFinite(at) ? Math.max(0, at - Date.now()) : NaN;
+}
+
+function abortableSleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+        const abortReason = () => signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' });
+        if (signal && signal.aborted) return reject(abortReason());
+        const onAbort = () => { clearTimeout(timer); reject(abortReason()); };
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+// Removes exactly n bytes from the front of a queue of buffers (n <= queued bytes).
+function takeBytes(queue, n) {
+    const parts = [];
+    let need = n;
+    while (need > 0) {
+        const head = queue[0];
+        if (head.length <= need) {
+            parts.push(head);
+            queue.shift();
+            need -= head.length;
+        } else {
+            parts.push(head.subarray(0, need));
+            queue[0] = head.subarray(need);
+            need = 0;
+        }
+    }
+    return parts.length === 1 ? parts[0] : Buffer.concat(parts, n);
+}
+
 function uploadSizeMismatch(got, expected) {
     const err = new Error(`UPLOAD_SIZE_MISMATCH: the stream gave ${got} bytes, expected ${expected}`);
     err.code = 'UPLOAD_SIZE_MISMATCH';
@@ -114,6 +169,10 @@ class OneDriveProvider extends CloudProvider {
 
         // PKCE (for public clients without secret)
         this._pkce = null;
+
+        // Pacing of upload fragment retries (instance fields so tests can shorten them).
+        this.retryBaseDelayMs = 1000;
+        this.retryMaxDelayMs = 60000;
     }
 
     _ensureConfigured() {
@@ -379,56 +438,147 @@ class OneDriveProvider extends CloudProvider {
         if (!uploadUrl) throw new Error('Graph upload session missing uploadUrl');
 
         try {
-            // PUT the stream in ranges with Content-Range. The upload URL carries its own
-            // credentials: Graph docs say not to send the Authorization header to it.
-            let offset = 0; // bytes sent
-            const sendRange = async (buf) => {
-                const putResp = await fetchFn(uploadUrl, {
-                    method: 'PUT',
-                    headers: {
-                        'Content-Length': String(buf.length),
-                        'Content-Range': `bytes ${offset}-${offset + buf.length - 1}/${size}`
-                    },
-                    body: buf,
-                    signal
-                });
-                offset += buf.length;
-                return putResp;
-            };
-
-            // The server commits the file as soon as the last range arrives, so that range is
-            // held back until the stream has ended and its length is known to match: extra
-            // bytes after a complete range would otherwise leave a committed file behind.
+            // The stream is collected into fragments of SESSION_FRAGMENT_BYTES. The server
+            // commits the file as soon as the last range arrives, so a full fragment is sent
+            // only once more data follows it, and the last one only after the stream has ended
+            // with exactly `size` bytes: extra bytes would otherwise leave a committed file behind.
+            const queue = [];
+            let queued = 0;
             let received = 0;
-            let pending = null;
+            let offset = 0; // bytes the server has accepted
             for await (const chunk of stream) {
                 const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
                 if (buf.length === 0) continue;
                 received += buf.length;
                 if (received > size) throw uploadSizeMismatch(received, size);
+                queue.push(buf);
+                queued += buf.length;
 
-                if (pending) {
-                    const putResp = await sendRange(pending);
-                    if (putResp.status !== 202) {
-                        throw putResp.ok
-                            ? new Error(`Graph upload session committed early at ${offset} of ${size} bytes`)
-                            : await graphUploadError('upload chunk', putResp);
-                    }
-                    await putResp.arrayBuffer(); // more ranges expected; release the response
+                while (queued > SESSION_FRAGMENT_BYTES) {
+                    const fragment = takeBytes(queue, SESSION_FRAGMENT_BYTES);
+                    queued -= SESSION_FRAGMENT_BYTES;
+                    await this._sendFragment(uploadUrl, fragment, offset, size, signal);
+                    offset += fragment.length;
                 }
-                pending = buf;
             }
             if (received !== size) throw uploadSizeMismatch(received, size);
 
-            // Last range: 200/201 with the driveItem of the uploaded file.
-            const finalResp = await sendRange(pending);
-            if (finalResp.status === 202) throw new Error('Graph upload session still expects data after the last range');
-            if (!finalResp.ok) throw await graphUploadError('upload chunk', finalResp);
+            const last = takeBytes(queue, queued);
+            const finalResp = await this._sendFragment(uploadUrl, last, offset, size, signal);
             return uploadedItem(await finalResp.json(), size, this.id);
         } catch (e) {
             cancelUploadSession(uploadUrl);
             throw e;
         }
+    }
+
+    // Sends one range of an upload session, retrying interruptions, 5xx and 429.
+    // Returns the response of the last range (200/201 with the driveItem). For any other
+    // range returns once the server has it. The upload URL carries its own credentials:
+    // Graph docs say not to send the Authorization header to it.
+    async _sendFragment(uploadUrl, buf, start, size, signal) {
+        const end = start + buf.length; // exclusive
+        const isLast = end === size;
+        let lastError = null;
+        let maybeDelivered = false; // an attempt failed in a way that may have reached the server
+
+        for (let attempt = 1; attempt <= FRAGMENT_ATTEMPTS; attempt++) {
+            if (attempt > 1) {
+                await abortableSleep(this._retryDelay(attempt - 1, lastError), signal);
+
+                // The failed attempt may still have reached the server (only the answer was
+                // lost). Ask which byte it expects next instead of guessing.
+                let next;
+                try {
+                    next = await this._nextExpectedOffset(uploadUrl, signal);
+                } catch (e) {
+                    if (signal && signal.aborted) throw e;
+                    if (e.code === 'UPLOAD_SESSION_GONE' && isLast && maybeDelivered) throw outcomeUnknown();
+                    if (e.code === 'UPLOAD_SESSION_GONE') throw e;
+                    lastError = e;
+                    continue;
+                }
+                if (next >= end) {
+                    if (isLast) throw outcomeUnknown(); // all bytes arrived, but the item was not returned
+                    return null;
+                }
+                if (next !== start) {
+                    throw uploadError('UPLOAD_SESSION_OUT_OF_SYNC', `the server expects byte ${next}, this range starts at byte ${start}`);
+                }
+            }
+
+            let resp;
+            try {
+                resp = await fetchFn(uploadUrl, {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Length': String(buf.length),
+                        'Content-Range': `bytes ${start}-${end - 1}/${size}`
+                    },
+                    body: buf,
+                    signal
+                });
+            } catch (e) {
+                if (signal && signal.aborted) throw e;
+                lastError = e; // connection interrupted: Graph ignores the bytes of such a request
+                maybeDelivered = true;
+                continue;
+            }
+
+            if (resp.status === 202) {
+                await resp.arrayBuffer(); // release the response
+                if (isLast) throw new Error('Graph upload session still expects data after the last range');
+                return resp;
+            }
+            if (resp.status === 200 || resp.status === 201) {
+                if (!isLast) throw new Error(`Graph upload session committed early at byte ${end} of ${size}`);
+                return resp;
+            }
+
+            const err = await graphUploadError('upload chunk', resp);
+            if (resp.status === 404) {
+                // Graph docs: the session no longer exists (expired or deleted).
+                err.code = 'UPLOAD_SESSION_GONE';
+                if (isLast && maybeDelivered) throw outcomeUnknown();
+                throw err;
+            }
+            // 416: the server already has (part of) this range; the status query sorts it out.
+            if (resp.status !== 416 && !RETRYABLE_STATUS.has(resp.status)) throw err;
+            err.retryAfterMs = parseRetryAfter(resp.headers.get('retry-after'));
+            lastError = err;
+        }
+        const netCode = lastError && lastError.cause && lastError.cause.code;
+        const gaveUp = new Error(`Graph upload chunk failed after ${FRAGMENT_ATTEMPTS} attempts (bytes ${start}-${end - 1}): ${lastError && lastError.message}${netCode ? ` (${netCode})` : ''}`);
+        gaveUp.cause = lastError;
+        if (lastError && lastError.status) gaveUp.status = lastError.status;
+        throw gaveUp;
+
+        function outcomeUnknown() {
+            return uploadError('UPLOAD_OUTCOME_UNKNOWN', 'the last part was sent but the answer was lost, so it is not known whether OneDrive saved the file. Check the folder before uploading again.');
+        }
+    }
+
+    // Graph docs: GET on the upload URL lists the ranges still missing, e.g. ["12345-"].
+    async _nextExpectedOffset(uploadUrl, signal) {
+        const resp = await fetchFn(uploadUrl, { method: 'GET', signal });
+        if (resp.status === 404) {
+            await resp.arrayBuffer();
+            throw uploadError('UPLOAD_SESSION_GONE', 'the upload session no longer exists on the server');
+        }
+        if (!resp.ok) throw await graphUploadError('upload status', resp);
+        const json = await resp.json();
+        const ranges = (json && Array.isArray(json.nextExpectedRanges)) ? json.nextExpectedRanges : [];
+        if (ranges.length === 0) return Number.POSITIVE_INFINITY; // nothing missing
+        const first = /^(\d+)-/.exec(String(ranges[0]));
+        if (!first) throw new Error(`Graph upload status has an unreadable range: ${ranges[0]}`);
+        return Number(first[1]);
+    }
+
+    _retryDelay(retryNo, err) {
+        if (err && err.status === 416) return 0; // not an overload: just resync
+        const backoff = this.retryBaseDelayMs * 2 ** (retryNo - 1);
+        const asked = err && Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : 0;
+        return Math.min(this.retryMaxDelayMs, Math.max(backoff, asked));
     }
 
     async rename(fileId, newName) {
