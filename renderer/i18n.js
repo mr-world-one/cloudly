@@ -99,6 +99,7 @@
             deleteFailed: 'Delete failed',
             confirmDelete: 'Delete "{0}"?',
             confirmDeleteDistributed: 'Delete distributed file "{0}" (all parts)?',
+            confirmRemoveDisk: 'Remove disk "{0}"? Its account will be disconnected from Cloudly; files in the cloud are not touched. Distributed files with parts on this disk will not open without it.',
 
             // Duplicates
             duplicatesTitle: 'Duplicates',
@@ -247,6 +248,7 @@
             deleteFailed: 'Не вдалося видалити',
             confirmDelete: 'Видалити «{0}»?',
             confirmDeleteDistributed: 'Видалити розподілений файл «{0}» (усі частини)?',
+            confirmRemoveDisk: 'Видалити диск «{0}»? Його акаунт буде відключено від Cloudly; файли в хмарі не зачіпаються. Розподілені файли, частини яких лежать на цьому диску, без нього не відкриються.',
 
             // Duplicates
             duplicatesTitle: 'Дублікати',

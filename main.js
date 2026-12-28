@@ -12,6 +12,7 @@ const sanitizeFilename = require('sanitize-filename');
 const mime = require('mime-types');
 
 const { VirtualFS } = require('./services/vfs.service.js');
+const { TokenStore } = require('./services/token-store.js');
 const { startOAuthCallbackServer } = require('./services/oauth-callback-server.js');
 const { getOAuthCallbackPort } = require('./services/config.js');
 const { toNodeReadable, chainStreams, createTransferWatchdog } = require('./services/stream-utils.js');
@@ -19,7 +20,11 @@ const cloudlyNames = require('./services/cloudly-names.js');
 
 dotenv.config();
 
-const vfs = new VirtualFS();
+// The disk list survives restarts (CL-006); disk adapters share one token store.
+const vfs = new VirtualFS({
+    diskStorePath: path.join(app.getPath('userData'), 'disks.json'),
+    tokenStore: new TokenStore()
+});
 
 let win;
 let tray;
@@ -766,8 +771,24 @@ ipcMain.handle('add-disk', (_, { providerId, position }) => {
     return { disk, disks: vfs.listDisks() };
 });
 
-ipcMain.handle('remove-disk', (_, { diskId }) => {
-    const idx = vfs.removeDisk(diskId);
+ipcMain.handle('remove-disk', async (_, { diskId }) => {
+    // Disconnects the account too (see VirtualFS.removeDisk); throws if that fails.
+    const idx = await vfs.removeDisk(diskId);
+    if (idx !== -1) {
+        // Disk ids are never reused, so the alias of a removed disk is just clutter.
+        try {
+            const aliases = readDiskAliases();
+            if (Object.prototype.hasOwnProperty.call(aliases, diskId)) {
+                delete aliases[diskId];
+                writeDiskAliases(aliases);
+            }
+        } catch (e) {
+            console.warn('[disks] could not drop the alias of', diskId, e && e.message);
+        }
+        for (const k of Object.keys(lastAuthTargetByProvider)) {
+            if (lastAuthTargetByProvider[k] === diskId) lastAuthTargetByProvider[k] = null;
+        }
+    }
     return { index: idx, disks: vfs.listDisks() };
 });
 

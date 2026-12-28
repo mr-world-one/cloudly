@@ -1322,7 +1322,17 @@ document.addEventListener('DOMContentLoaded', () => {
             btnRemove.textContent = t('remove');
             btnRemove.addEventListener('click', async (e) => {
                 e.stopPropagation();
-                await window.api.removeDisk(disk.id);
+                // Removing a disk also disconnects its account (CL-006).
+                if (!iConfirm(t('confirmRemoveDisk', displayNameForDisk(disk)))) return;
+                try {
+                    await window.api.removeDisk(disk.id);
+                } catch (err) {
+                    console.error(err);
+                    setStatus(t('error'));
+                    iAlert(friendlyError(err));
+                    await loadDrives();
+                    return;
+                }
                 if (state.diskId === disk.id) {
                     state.diskId = null;
                     state.folderStack = [];
@@ -1416,7 +1426,22 @@ document.addEventListener('DOMContentLoaded', () => {
         btnRemoveLast.addEventListener('click', async () => {
             const disks = await window.api.listDisks();
             if (!disks || disks.length === 0) return;
-            await window.api.removeDisk(disks[disks.length - 1].id);
+            const last = disks[disks.length - 1];
+            let label = last.name;
+            try {
+                const aliasRes = (typeof window.api.getDiskAliases === 'function') ? await window.api.getDiskAliases() : null;
+                const alias = aliasRes && aliasRes.aliases ? aliasRes.aliases[last.id] : null;
+                if (alias && String(alias).trim()) label = String(alias).trim();
+            } catch { /* fall back to the default name */ }
+            // Removing a disk also disconnects its account (CL-006).
+            if (!iConfirm(t('confirmRemoveDisk', label))) return;
+            try {
+                await window.api.removeDisk(last.id);
+            } catch (err) {
+                console.error(err);
+                setStatus(t('error'));
+                iAlert(friendlyError(err));
+            }
             await loadDrives();
         });
     }

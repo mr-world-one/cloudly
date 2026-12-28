@@ -81,6 +81,21 @@ class TokenStore {
     const key = this._key(providerId, accountKey);
     return fs.existsSync(this.file(key));
   }
+
+  // Account keys that have a token file for this provider ("<providerId>__<accountKey>.json").
+  listAccountKeys(providerId) {
+    const prefix = `${providerId}__`;
+    let names;
+    try {
+      names = fs.readdirSync(this.baseDir);
+    } catch {
+      return [];
+    }
+    return names
+      .filter(n => n.startsWith(prefix) && n.endsWith('.json'))
+      .map(n => n.slice(prefix.length, -'.json'.length))
+      .filter(Boolean);
+  }
 }
 
 module.exports = { TokenStore };

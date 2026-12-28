@@ -7,9 +7,13 @@ const fs = require('fs');
 const path = require('path');
 const { toNodeReadable, createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('./stream-utils.js');
 const names = require('./cloudly-names.js');
+const { DiskStore, parseDiskId } = require('./disk-store.js');
 
 class VirtualFS {
-    constructor() {
+    // diskStorePath: where the disk list is kept between launches (CL-006); without it the
+    //   list lives in memory only. tokenStore: the TokenStore the disk adapters share; it is
+    //   also used to find disks whose account has a saved token.
+    constructor({ diskStorePath = null, tokenStore = null } = {}) {
         this.providers = [
             { id: 'google', name: 'Google Drive' },
             { id: 'onedrive', name: 'OneDrive' }
@@ -24,49 +28,142 @@ class VirtualFS {
         // adapters are per-disk now: key is diskId (e.g. google-1), plus a fallback per provider
         this.adapters = {};
 
-        // create initial disk
-        this.addDisk('google');
+        this.tokenStore = tokenStore;
+        this.diskStore = diskStorePath ? new DiskStore(diskStorePath) : null;
+        this.diskStoreProblem = null;
+        this._restoreDisks();
+    }
+
+    // Nothing is written here: the list is saved only when it changes. (A second app
+    // instance builds a VirtualFS before it learns that it has to quit.)
+    _restoreDisks() {
+        const providerIds = this.providers.map(p => p.id);
+
+        let saved = null;
+        if (this.diskStore) {
+            const { state, problem } = this.diskStore.load(providerIds);
+            saved = state;
+            if (problem) {
+                this.diskStoreProblem = problem;
+                console.warn('[disks]', problem);
+            }
+        }
+
+        // A disk whose account has a saved token comes back with the same id even if the list
+        // does not have it: installs from before CL-006 never saved a list, and a failed save
+        // must not cost a connected account. Distributed files refer to disks by this id.
+        // (Removing a disk deletes its token first, so removed disks do not come back.)
+        const disks = saved ? [...saved.disks] : [];
+        const known = new Set(disks.map(d => d.id));
+        for (const d of this._diskIdsWithTokens(providerIds)) {
+            if (!known.has(d.id)) {
+                disks.push(d);
+                known.add(d.id);
+            }
+        }
+
+        const counters = {};
+        for (const pid of providerIds) {
+            const used = disks.filter(d => d.provider === pid).map(d => parseDiskId(d.id, providerIds).index);
+            counters[pid] = Math.max(saved ? saved.counters[pid] : 0, 0, ...used);
+        }
+        this._counters = counters;
+
+        for (const d of disks) this._attachDisk(d.provider, d.id);
+
+        // Very first launch: start with one Google disk (saved once the list changes).
+        if (!saved && disks.length === 0) {
+            this._counters.google = 1;
+            this._attachDisk('google', 'google-1');
+        }
+    }
+
+    _diskIdsWithTokens(providerIds) {
+        if (!this.tokenStore || typeof this.tokenStore.listAccountKeys !== 'function') return [];
+        const out = [];
+        for (const pid of providerIds) {
+            const found = this.tokenStore.listAccountKeys(pid)
+                .map(key => parseDiskId(key, providerIds))
+                .filter(p => p && p.provider === pid)
+                .sort((a, b) => a.index - b.index);
+            for (const p of found) out.push({ id: `${pid}-${p.index}`, provider: pid });
+        }
+        return out;
+    }
+
+    _makeDisk(providerId, id) {
+        const prov = this.providers.find(p => p.id === providerId);
+        const { index } = parseDiskId(id, this.providers.map(p => p.id));
+        return { id, name: `${prov.name} #${index}`, type: 'disk', provider: providerId };
+    }
+
+    // Create adapter instance bound to this diskId so tokens are per-account.
+    _createAdapter(providerId, id) {
+        let adapter = null;
+        if (providerId === 'google') adapter = new GoogleProvider({ accountKey: id });
+        else if (providerId === 'onedrive') adapter = new OneDriveProvider({ accountKey: id });
+        if (adapter && this.tokenStore) adapter.tokenStore = this.tokenStore;
+        return adapter;
+    }
+
+    _attachDisk(providerId, id, position) {
+        const disk = this._makeDisk(providerId, id);
+        this.adapters[id] = this._createAdapter(providerId, id);
+        if (typeof position === 'number' && position >= 0 && position <= this.disks.length) {
+            this.disks.splice(position, 0, disk);
+        } else {
+            this.disks.push(disk);
+        }
+        return disk;
+    }
+
+    _saveDisks(disks, counters) {
+        if (this.diskStore) this.diskStore.save({ disks, counters });
     }
 
     listDisks() {
-        return this.disks;
+        return this.disks.map(d => ({ ...d }));
     }
 
     getProviders() {
         return this.providers;
     }
 
+    // The new list is saved before anything changes in memory: if saving fails, addDisk
+    // throws and the disk does not exist.
     addDisk(providerId, position = undefined) {
         const prov = this.providers.find(p => p.id === providerId);
         if (!prov) return null;
 
-        this._counters[providerId] = (this._counters[providerId] || 0) + 1;
-        const idx = this._counters[providerId];
-        const id = `${providerId}-${idx}`;
-        const name = `${prov.name} #${idx}`;
-        const disk = { id, name, type: 'disk', provider: providerId };
+        const index = (this._counters[providerId] || 0) + 1;
+        const id = `${providerId}-${index}`;
+        const counters = { ...this._counters, [providerId]: index };
+        const disks = [...this.disks];
+        const entry = this._makeDisk(providerId, id);
+        if (typeof position === 'number' && position >= 0 && position <= disks.length) disks.splice(position, 0, entry);
+        else disks.push(entry);
 
-        // Create adapter instance bound to this diskId so tokens are per-account.
-        if (providerId === 'google') {
-            this.adapters[id] = new GoogleProvider({ accountKey: id });
-        } else if (providerId === 'onedrive') {
-            this.adapters[id] = new OneDriveProvider({ accountKey: id });
-        }
-
-        if (typeof position === 'number' && position >= 0 && position <= this.disks.length) {
-            this.disks.splice(position, 0, disk);
-        } else {
-            this.disks.push(disk);
-        }
-
-        return disk;
+        this._saveDisks(disks, counters);
+        this._counters = counters;
+        this.adapters[id] = this._createAdapter(providerId, id);
+        this.disks = disks;
+        return { ...entry };
     }
 
-    removeDisk(diskId) {
+    // Removing a disk disconnects its account (deletes the saved token). Otherwise the token
+    // would bring the disk back on the next launch (CL-006). The token goes first: if that
+    // fails, the disk stays as it was.
+    async removeDisk(diskId) {
         const index = this.disks.findIndex(d => d.id === diskId);
         if (index === -1) return -1;
-        this.disks.splice(index, 1);
-        try { delete this.adapters[diskId]; } catch { /* ignore */ }
+
+        const adapter = this.adapters[diskId];
+        if (adapter && typeof adapter.disconnect === 'function') await adapter.disconnect();
+
+        const disks = this.disks.filter(d => d.id !== diskId);
+        this._saveDisks(disks, this._counters);
+        this.disks = disks;
+        delete this.adapters[diskId];
         return index;
     }
 
