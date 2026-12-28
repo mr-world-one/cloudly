@@ -432,6 +432,7 @@ ipcMain.handle('download-distributed-saveas', async (_, { disk, manifestFileId, 
 
         let transferred = 0;
         await vfs.reconstructDistributedToFile(manifest, outPath, {
+            isCanceled: () => { const j = jobs.get(jobId); return !!(j && j.canceled); },
             onChunk: (ch) => {
                 const inc = typeof ch.size === 'number' ? ch.size : 0;
                 transferred += inc;
@@ -442,11 +443,6 @@ ipcMain.handle('download-distributed-saveas', async (_, { disk, manifestFileId, 
                     total,
                     done: false
                 });
-
-                const j = jobs.get(jobId);
-                if (j && j.canceled) {
-                    throw new Error('CANCELED');
-                }
             }
         });
 
@@ -454,14 +450,15 @@ ipcMain.handle('download-distributed-saveas', async (_, { disk, manifestFileId, 
         finishJob(jobId);
         return { ok: true, path: outPath, jobId };
     } catch (e) {
+        // No unlink of outPath here: reconstruction writes to a temp file and only renames it
+        // over outPath on success, so on failure outPath is either absent or the user's
+        // pre-existing file, which must stay intact.
         if (String(e.message || e).includes('CANCELED')) {
-            tryUnlink(outPath);
             sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
-        tryUnlink(outPath);
         sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
@@ -1057,6 +1054,7 @@ ipcMain.handle('open-distributed', async (_, { disk, manifestFileId }) => {
 
         let transferred = 0;
         await vfs.reconstructDistributedToFile(manifest, tmpPath, {
+            isCanceled: () => { const j = jobs.get(jobId); return !!(j && j.canceled); },
             onChunk: (ch) => {
                 const inc = typeof ch.size === 'number' ? ch.size : 0;
                 transferred += inc;
@@ -1067,11 +1065,6 @@ ipcMain.handle('open-distributed', async (_, { disk, manifestFileId }) => {
                     total,
                     done: false
                 });
-
-                const j = jobs.get(jobId);
-                if (j && j.canceled) {
-                    throw new Error('CANCELED');
-                }
             }
         });
 

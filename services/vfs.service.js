@@ -3,6 +3,8 @@ const { GoogleProvider } = require('../providers/google.provider.js');
 const { OneDriveProvider } = require('../providers/onedrive.provider.js');
 const { Readable } = require('stream');
 const crypto = require('crypto');
+const fs = require('fs');
+const { toNodeReadable } = require('./stream-utils.js');
 
 class VirtualFS {
     constructor() {
@@ -520,71 +522,101 @@ class VirtualFS {
         return json;
     }
 
-    async reconstructDistributedToFile(manifest, outPath, { onChunk } = {}) {
-        const fs = require('fs');
-        const out = fs.createWriteStream(outPath);
+    async reconstructDistributedToFile(manifest, outPath, { onChunk, isCanceled } = {}) {
+        // Guarantees: outPath is only created/replaced after every chunk was verified
+        // (exact size + sha256); on any failure or cancel nothing is left behind and an
+        // existing file at outPath stays untouched.
+        // Each chunk is written at its absolute offset of a temp file, so bytes written by a
+        // replica that later turns out bad (hash mismatch, dropped connection) are fully
+        // overwritten by the next replica.
+        const chunks = validateManifestLayout(manifest);
+        const shouldCancel = typeof isCanceled === 'function' ? isCanceled : () => false;
+        const tmpPath = `${outPath}.${crypto.randomBytes(6).toString('hex')}.cloudly-partial`;
 
-        const writeChunkFromStream = async (stream) => {
-            await new Promise((resolve, reject) => {
-                stream.on('error', reject);
-                out.on('error', reject);
-                stream.on('end', resolve);
-                stream.pipe(out, { end: false });
-            });
-        };
+        const fh = await fs.promises.open(tmpPath, 'wx');
+        let fhClosed = false;
+        try {
+            for (const ch of chunks) {
+                if (shouldCancel()) throw new Error('CANCELED');
+                if (onChunk) onChunk(ch);
 
-        for (const ch of (manifest.chunks || [])) {
-            if (onChunk) onChunk(ch);
-
-            const expected = ch.sha256 || null;
-            let ok = false;
-            let lastErr = null;
-
-            for (const r of (ch.replicas || [])) {
-                try {
-                    const res = await this.downloadStream(r.diskId, r.providerFileId);
-                    const nodeStream = res.stream;
-
-                    // optional sha256 verify while streaming
-                    const hasher = expected ? crypto.createHash('sha256') : null;
-                    const { Transform } = require('stream');
-                    const tap = new Transform({
-                        transform(chunk, _enc, cb) {
-                            try { if (hasher) hasher.update(chunk); } catch { /* ignore */ }
-                            cb(null, chunk);
-                        }
-                    });
-
-                    await writeChunkFromStream(nodeStream.pipe(tap));
-
-                    if (expected && hasher) {
-                        const got = hasher.digest('hex');
-                        if (got !== expected) {
-                            throw new Error(`CHUNK_HASH_MISMATCH idx=${ch.idx}`);
-                        }
+                const failures = [];
+                let ok = false;
+                for (const r of ch.replicas) {
+                    if (!r || !r.diskId || !r.providerFileId) continue;
+                    try {
+                        await this._writeChunkReplicaAt(fh, ch, r, shouldCancel);
+                        ok = true;
+                        break;
+                    } catch (e) {
+                        if (e && e.message === 'CANCELED') throw e;
+                        failures.push(`${r.diskId}: ${e && e.message ? e.message : e}`);
                     }
+                }
 
-                    ok = true;
-                    break;
-                } catch (e) {
-                    lastErr = e;
+                if (!ok) {
+                    throw new Error(`CHUNK_MISSING: Chunk ${ch.idx + 1} could not be downloaded. It may have been deleted from the cloud. Details: ${failures.join('; ')}`);
                 }
             }
 
-            if (!ok) {
-                out.destroy();
-                const errMsg = lastErr ? lastErr.message : '';
-                throw new Error(`CHUNK_MISSING: Chunk ${ch.idx + 1} could not be downloaded. It may have been deleted from the cloud. Details: ${errMsg}`);
+            const st = await fh.stat();
+            if (st.size !== manifest.size) {
+                throw new Error(`RECONSTRUCT_SIZE_MISMATCH: expected ${manifest.size} bytes, got ${st.size}`);
             }
+
+            await fh.close();
+            fhClosed = true;
+            await fs.promises.rename(tmpPath, outPath);
+            return true;
+        } catch (e) {
+            if (!fhClosed) {
+                try { await fh.close(); } catch { /* ignore */ }
+            }
+            try { await fs.promises.rm(tmpPath, { force: true }); } catch { /* ignore */ }
+            throw e;
+        }
+    }
+
+    async _writeChunkReplicaAt(fh, ch, replica, shouldCancel) {
+        // Downloads one replica of a chunk into fh at [ch.start, ch.end]; throws unless the
+        // replica has exactly ch.size bytes and (when recorded) the expected sha256.
+        const res = await this.downloadStream(replica.diskId, replica.providerFileId);
+        const stream = toNodeReadable(res && res.stream);
+
+        const hasher = crypto.createHash('sha256');
+        let received = 0;
+        try {
+            if (res && typeof res.size === 'number' && res.size !== ch.size) {
+                throw new Error(`CHUNK_SIZE_MISMATCH idx=${ch.idx}: replica has ${res.size} bytes, expected ${ch.size}`);
+            }
+
+            for await (const piece of stream) {
+                if (shouldCancel()) throw new Error('CANCELED');
+
+                const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength);
+                if (received + buf.length > ch.size) {
+                    throw new Error(`CHUNK_SIZE_MISMATCH idx=${ch.idx}: replica is larger than ${ch.size} bytes`);
+                }
+
+                hasher.update(buf);
+                let off = 0;
+                while (off < buf.length) {
+                    const { bytesWritten } = await fh.write(buf, off, buf.length - off, ch.start + received + off);
+                    off += bytesWritten;
+                }
+                received += buf.length;
+            }
+        } finally {
+            // Release the connection if we stopped early (error, cancel, size mismatch).
+            if (typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy();
         }
 
-        out.end();
-        await new Promise((resolve, reject) => {
-            out.on('close', resolve);
-            out.on('error', reject);
-        });
-
-        return true;
+        if (received !== ch.size) {
+            throw new Error(`CHUNK_SIZE_MISMATCH idx=${ch.idx}: got ${received} of ${ch.size} bytes`);
+        }
+        if (ch.sha256 && hasher.digest('hex') !== String(ch.sha256).toLowerCase()) {
+            throw new Error(`CHUNK_HASH_MISMATCH idx=${ch.idx}`);
+        }
     }
 
     async deleteItem(disk, itemId) {
@@ -876,6 +908,36 @@ async function streamToBuffer(stream, expectedBytes) {
         }
     }
     return Buffer.concat(chunks, total);
+}
+
+// Returns manifest chunks ordered by idx after checking that they tile [0, size) exactly,
+// so a damaged or tampered manifest cannot produce a file with gaps or overlaps.
+function validateManifestLayout(manifest) {
+    const size = manifest ? manifest.size : undefined;
+    if (!Number.isSafeInteger(size) || size < 0) {
+        throw new Error('MANIFEST_INVALID: missing or invalid size');
+    }
+    if (!Array.isArray(manifest.chunks)) {
+        throw new Error('MANIFEST_INVALID: missing chunks');
+    }
+
+    const chunks = [...manifest.chunks].sort((a, b) => (a && b ? a.idx - b.idx : 0));
+    let expectedStart = 0;
+    for (const ch of chunks) {
+        const ok = ch
+            && Number.isSafeInteger(ch.start) && Number.isSafeInteger(ch.end)
+            && ch.start === expectedStart && ch.end >= ch.start
+            && ch.size === ch.end - ch.start + 1
+            && Array.isArray(ch.replicas) && ch.replicas.length > 0;
+        if (!ok) {
+            throw new Error(`MANIFEST_INVALID: chunk ${ch && ch.idx} has an invalid range or no replicas`);
+        }
+        expectedStart = ch.end + 1;
+    }
+    if (expectedStart !== size) {
+        throw new Error(`MANIFEST_INVALID: chunks cover ${expectedStart} of ${size} bytes`);
+    }
+    return chunks;
 }
 
 function pathJoin(a, b) {
