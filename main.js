@@ -5,14 +5,15 @@ const os = require('os');
 const crypto = require('crypto');
 const dotenv = require('dotenv');
 const archiver = require('archiver');
-const { pipeline } = require('stream/promises');
-const { Transform, Readable } = require('stream');
+const { pipeline, finished } = require('stream/promises');
+const { Transform } = require('stream');
 const sanitizeFilename = require('sanitize-filename');
 const mime = require('mime-types');
 
 const { VirtualFS } = require('./services/vfs.service.js');
 const { startOAuthCallbackServer } = require('./services/oauth-callback-server.js');
 const { getOAuthCallbackPort } = require('./services/config.js');
+const { toNodeReadable, chainStreams } = require('./services/stream-utils.js');
 
 dotenv.config();
 
@@ -29,27 +30,6 @@ const jobs = new Map(); // jobId -> { canceled: boolean }
 // progress throttling per job
 const lastProgressAt = new Map(); // jobId -> ms
 const PROGRESS_MIN_INTERVAL_MS = 80;
-
-// Convert fetch/undici Web ReadableStream into Node.js Readable.
-// Some providers (e.g., OneDrive via fetch) return a Web stream; pipeline() needs a Node Readable.
-function toNodeReadable(stream) {
-    if (!stream) return Readable.from([]);
-
-    // Node stream already
-    if (typeof stream.pipe === 'function') return stream;
-
-    // Web ReadableStream (WHATWG)
-    if (typeof Readable.fromWeb === 'function' && typeof stream.getReader === 'function') {
-        return Readable.fromWeb(stream);
-    }
-
-    // Iterable/async-iterable fallback
-    if (typeof stream[Symbol.asyncIterator] === 'function' || typeof stream[Symbol.iterator] === 'function') {
-        return Readable.from(stream);
-    }
-
-    throw new Error('Unsupported stream type');
-}
 
 function newJob() {
     const id = crypto.randomBytes(8).toString('hex');
@@ -516,6 +496,9 @@ ipcMain.handle('download-file-saveas', async (_, { disk, fileId }) => {
 ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderName }) => {
     const jobId = newJob();
     let outPath = null;
+    let output = null;
+    let archive = null;
+    const entryStreams = [];
 
     try {
         const rootName = safeFilename(folderName || 'folder');
@@ -534,15 +517,27 @@ ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderN
 
         outPath = res.filePath;
 
-        const output = fs.createWriteStream(outPath);
-        const archive = archiver('zip', { zlib: { level: 9 } });
+        output = fs.createWriteStream(outPath);
+        archive = archiver('zip', { zlib: { level: 9 } });
 
+        // Settles on the first failure of the output file, the archiver or any entry stream.
+        // Entry errors must be reported here explicitly: archiver does not watch its input
+        // streams for errors and would wait for a failed entry forever.
+        let zipError = null;
+        let rejectDone;
         const done = new Promise((resolve, reject) => {
+            rejectDone = reject;
             output.on('close', resolve);
             output.on('error', reject);
             archive.on('warning', (err) => console.warn('archiver warning', err));
             archive.on('error', reject);
         });
+        done.catch(() => { /* awaited below; avoid an unhandled rejection before that */ });
+        const failZip = (err) => {
+            if (zipError) return;
+            zipError = err;
+            rejectDone(err);
+        };
 
         archive.pipe(output);
 
@@ -555,6 +550,7 @@ ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderN
         for (const f of files) {
             const j = jobs.get(jobId);
             if (j && j.canceled) throw new Error('CANCELED');
+            if (zipError) throw zipError;
 
             idx++;
             const display = f.relPath || f.name || 'file';
@@ -562,20 +558,32 @@ ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderN
 
             const streamResRaw = await vfs.downloadStream(disk, f.id);
             const nodeStream = toNodeReadable(streamResRaw.stream);
+            entryStreams.push(nodeStream);
 
             const zipPath = safeZipPath(f.relPath || streamResRaw.name || f.name || 'file');
             const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${display}`, totalBytes: streamResRaw.size });
 
-            archive.append(nodeStream.pipe(prog), { name: zipPath });
+            archive.append(chainStreams(nodeStream, prog, failZip), { name: zipPath });
         }
 
-        await archive.finalize();
-        await done;
+        await Promise.all([archive.finalize(), done]);
 
         sendProgress({ jobId, label: `I18N:transfer.saved/${path.basename(outPath)}`, done: true });
         finishJob(jobId);
         return { ok: true, path: outPath, name: path.basename(outPath), jobId };
     } catch (e) {
+        // Stop everything still running and close the output file before deleting it.
+        for (const s of entryStreams) {
+            try { s.destroy(); } catch { /* ignore */ }
+        }
+        if (archive) {
+            try { archive.abort(); } catch { /* ignore */ }
+        }
+        if (output) {
+            output.destroy();
+            await finished(output).catch(() => { /* destroyed on purpose */ });
+        }
+
         if (String(e.message || e).includes('CANCELED')) {
             tryUnlink(outPath);
             sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
@@ -859,13 +867,19 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
             const stream = fs.createReadStream(filePath);
             const prog = createProgressStream({ jobId, label, totalBytes: size });
 
-            const up = await vfs.uploadStream(disk, {
-                folderId: 'root',
-                name,
-                mimeType,
-                size,
-                stream: stream.pipe(prog)
-            });
+            let up;
+            try {
+                up = await vfs.uploadStream(disk, {
+                    folderId: 'root',
+                    name,
+                    mimeType,
+                    size,
+                    stream: chainStreams(stream, prog)
+                });
+            } finally {
+                // Release the file handle even if the provider stopped reading early.
+                stream.destroy();
+            }
 
             sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
             finishJob(jobId);
@@ -946,7 +960,7 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
                     }
                 });
 
-                const s = createChunkStream(start, end).pipe(prog);
+                const s = chainStreams(createChunkStream(start, end), prog);
                 s._cloudlySha256Stream = prog;
                 return s;
             }
@@ -1181,13 +1195,17 @@ async function uploadLocalEntry({ disk, parentFolderId, localPath, jobId, prefix
         const stream = fs.createReadStream(localPath);
         const prog = createProgressStream({ jobId, label, totalBytes: size });
 
-        await vfs.uploadStream(disk, {
-            folderId: parentFolderId || 'root',
-            name,
-            mimeType,
-            size,
-            stream: stream.pipe(prog)
-        });
+        try {
+            await vfs.uploadStream(disk, {
+                folderId: parentFolderId || 'root',
+                name,
+                mimeType,
+                size,
+                stream: chainStreams(stream, prog)
+            });
+        } finally {
+            stream.destroy();
+        }
 
         sendProgress({ jobId, label: `Uploaded ${name}`, transferred: size, total: size, done: false });
         return;
@@ -1248,7 +1266,7 @@ async function uploadLocalEntry({ disk, parentFolderId, localPath, jobId, prefix
                 }
             });
 
-            const s = createChunkStream(start, end).pipe(prog);
+            const s = chainStreams(createChunkStream(start, end), prog);
             s._cloudlySha256Stream = prog;
             return s;
         }
