@@ -15,6 +15,7 @@ const { VirtualFS } = require('./services/vfs.service.js');
 const { startOAuthCallbackServer } = require('./services/oauth-callback-server.js');
 const { getOAuthCallbackPort } = require('./services/config.js');
 const { toNodeReadable, chainStreams, createTransferWatchdog } = require('./services/stream-utils.js');
+const cloudlyNames = require('./services/cloudly-names.js');
 
 dotenv.config();
 
@@ -382,20 +383,21 @@ ipcMain.handle("list-files", async (_, { disk, folderId, options }) => {
 
     for (const it of items) {
         const n = it.name || '';
-        if (n.includes('.cloudly.part-') || n.endsWith('.cloudly.part-00000') || n.includes('.cloudly.part-') || n.endsWith('.replica')) {
+        if (cloudlyNames.isPartName(n)) {
             // hide internal chunks
             continue;
         }
 
-        if (n.endsWith('.cloudly.manifest.json')) {
+        if (cloudlyNames.isManifestName(n)) {
             // represent as a single virtual file (downloadable)
+            const displayName = cloudlyNames.displayNameFromManifestName(n);
             virtuals.push({
                 ...it,
                 type: 'file',
                 isDistributed: true,
                 manifestFileId: it.id,
-                displayName: n.replace(/\.cloudly\.manifest\.json$/i, ''),
-                name: n.replace(/\.cloudly\.manifest\.json$/i, ''),
+                displayName,
+                name: displayName,
                 mimeType: 'cloudly/distributed',
                 // show total size (renderer may augment with local usage)
                 size: undefined
@@ -419,15 +421,15 @@ ipcMain.handle("list-all-items", async (_, { options }) => {
         const n = it.name || '';
 
         // hide internal chunks
-        if (n.includes('.cloudly.part-') || n.endsWith('.replica')) continue;
+        if (cloudlyNames.isPartName(n)) continue;
 
         // convert manifest into virtual file
-        if (n.endsWith('.cloudly.manifest.json')) {
+        if (cloudlyNames.isManifestName(n)) {
             out.push({
                 ...it,
                 type: 'file',
                 isDistributed: true,
-                name: n.replace(/\.cloudly\.manifest\.json$/i, ''),
+                name: cloudlyNames.displayNameFromManifestName(n),
                 mimeType: 'cloudly/distributed',
                 size: undefined
             });
@@ -1367,7 +1369,7 @@ ipcMain.handle('get-disk-quota', async (_, { disk }) => {
 
 ipcMain.handle('read-distributed-manifest', async (_, { disk, manifestFileId, name }) => {
     // disk: which disk to read from
-    // manifestFileId: id of *.cloudly.manifest.json in that disk
+    // manifestFileId: id of the manifest file on that disk (see services/cloudly-names.js)
     // name is optional and only used as fallback for finding the manifest by filename
     if (disk && manifestFileId) {
         return await vfs.loadManifestByFileId(disk, manifestFileId);
@@ -1378,9 +1380,10 @@ ipcMain.handle('read-distributed-manifest', async (_, { disk, manifestFileId, na
     if (!disk || !base) return null;
 
     const manifests = await vfs.findDistributedManifestsInRoot(disk);
-    const expected = base.endsWith('.cloudly.manifest.json') ? base : `${base}.cloudly.manifest.json`;
-    const found = (manifests || []).find(m => (m.name || '') === expected);
-    if (!found) return null;
+    const wanted = cloudlyNames.isManifestName(base) ? cloudlyNames.displayNameFromManifestName(base) : base;
+    const found = (manifests || []).filter(m => cloudlyNames.displayNameFromManifestName(m.name) === wanted);
+    // Several distributed files can share a name; without an id we cannot tell which one is meant.
+    if (found.length !== 1) return null;
 
-    return await vfs.loadManifestByFileId(disk, found.id);
+    return await vfs.loadManifestByFileId(disk, found[0].id);
 });

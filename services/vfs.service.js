@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { toNodeReadable, createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('./stream-utils.js');
+const names = require('./cloudly-names.js');
 
 class VirtualFS {
     constructor() {
@@ -224,13 +225,17 @@ class VirtualFS {
         return await adapter.getQuota();
     }
 
-    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal }) {
+    // conflictBehavior: what to do when the folder already has an item with this name.
+    // 'rename' (default) keeps both, 'fail' rejects with code NAME_CONFLICT, 'replace'
+    // overwrites. Google Drive allows duplicate names, so there a new file never touches
+    // an existing one whatever the value.
+    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal, conflictBehavior }) {
         if (!disk) throw new Error('Missing disk');
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.uploadStream !== 'function') {
             throw new Error('Upload is not supported for this provider');
         }
-        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal });
+        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior });
     }
 
     async deleteFile(disk, fileId) {
@@ -246,7 +251,7 @@ class VirtualFS {
         // returns manifest items in root
         const res = await this.listFiles(disk, 'root', { pageSize: 200 });
         const items = (res && res.items) ? res.items : [];
-        return items.filter(it => (it.type === 'file') && (it.name || '').endsWith('.cloudly.manifest.json'));
+        return items.filter(it => (it.type === 'file') && names.isManifestName(it.name));
     }
 
     async readJsonFile(disk, fileId) {
@@ -266,7 +271,7 @@ class VirtualFS {
             throw new Error('DISTRIBUTED_UPLOAD_REQUIRES_SIZE');
         }
 
-        const objectId = crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
+        const objectId = crypto.randomUUID();
 
         const MAX_CHUNK = 32 * 1024 * 1024;
         const MIN_CHUNK = 256 * 1024; 
@@ -397,7 +402,9 @@ class VirtualFS {
                 const end = Math.min(size - 1, start + partSize - 1);
                 partSize = end - start + 1;
 
-                const partName = `${name}.cloudly.part-${String(idx).padStart(5, '0')}`;
+                // Names are unique per object and uploaded with conflictBehavior 'fail': an
+                // existing item with the same name must never be overwritten (CL-005).
+                const partName = names.partName(name, objectId, idx);
 
                 const buf = await streamToBuffer(createChunkStream(start, end), partSize);
                 const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
@@ -413,16 +420,18 @@ class VirtualFS {
                         name: partName,
                         mimeType: 'application/octet-stream',
                         size: partSize,
-                        stream: Readable.from(buf)
+                        stream: Readable.from(buf),
+                        conflictBehavior: 'fail'
                     });
                     createdFiles.push({ diskId: diskA, fileId: upA.id });
 
                     const upB = await this.uploadStream(diskB, {
                         folderId: 'root',
-                        name: partName + '.replica',
+                        name: names.replicaName(name, objectId, idx),
                         mimeType: 'application/octet-stream',
                         size: partSize,
-                        stream: Readable.from(buf)
+                        stream: Readable.from(buf),
+                        conflictBehavior: 'fail'
                     });
                     createdFiles.push({ diskId: diskB, fileId: upB.id });
 
@@ -446,7 +455,8 @@ class VirtualFS {
                         name: partName,
                         mimeType: 'application/octet-stream',
                         size: partSize,
-                        stream: Readable.from(buf)
+                        stream: Readable.from(buf),
+                        conflictBehavior: 'fail'
                     });
                     createdFiles.push({ diskId: diskA, fileId: upA.id });
 
@@ -477,7 +487,7 @@ class VirtualFS {
                 chunks
             };
 
-            const manifestName = `${name}.cloudly.manifest.json`;
+            const manifestName = names.manifestName(name, objectId);
             const manifestBody = Buffer.from(JSON.stringify(manifest, null, 2), 'utf8');
 
             // Only place manifest on disks that actually contain at least one chunk replica.
@@ -499,7 +509,8 @@ class VirtualFS {
                     name: manifestName,
                     mimeType: 'application/json',
                     size: manifestBody.length,
-                    stream: Readable.from(manifestBody)
+                    stream: Readable.from(manifestBody),
+                    conflictBehavior: 'fail'
                 });
                 createdFiles.push({ diskId: d, fileId: up.id });
                 replicas.push({ diskId: d, manifestFileId: up.id });
@@ -681,7 +692,7 @@ class VirtualFS {
 
         const warnings = [];
         const manifestTargets = [{ diskId: disk, fileId: manifestFileId }];
-        const manifestName = `${manifest.filename}.cloudly.manifest.json`;
+        const copyNames = new Set(names.manifestNameCandidates(manifest.filename, objectId));
 
         for (const d of this.listDisks().map(x => x.id)) {
             let items;
@@ -693,7 +704,7 @@ class VirtualFS {
             }
 
             for (const it of items) {
-                if (!it || it.type !== 'file' || it.name !== manifestName) continue;
+                if (!it || it.type !== 'file' || !copyNames.has(it.name)) continue;
                 if (d === disk && it.id === manifestFileId) continue;
                 if (!objectId) {
                     warnings.push(`${d}/${it.id}: kept, the manifest has no objectId to compare`);
@@ -813,8 +824,7 @@ class VirtualFS {
     }
 
     _isInternalCloudlyName(name) {
-        const n = (name || '').toString();
-        return n.includes('.cloudly.part-') || n.endsWith('.replica') || n.endsWith('.cloudly.manifest.json');
+        return names.isInternalName(name);
     }
 
     async _sha256OfRemoteFile(disk, fileId) {

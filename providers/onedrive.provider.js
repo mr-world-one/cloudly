@@ -52,6 +52,44 @@ async function readStreamToBuffer(stream, sizeLimitBytes) {
     return Buffer.concat(chunks, total);
 }
 
+const CONFLICT_BEHAVIORS = new Set(['rename', 'fail', 'replace']);
+
+function uploadSizeMismatch(got, expected) {
+    const err = new Error(`UPLOAD_SIZE_MISMATCH: the stream gave ${got} bytes, expected ${expected}`);
+    err.code = 'UPLOAD_SIZE_MISMATCH';
+    return err;
+}
+
+async function graphUploadError(op, resp) {
+    const text = await resp.text().catch(() => '');
+    const err = new Error(`Graph ${op} failed: ${resp.status} ${text}`);
+    err.status = resp.status;
+    if (resp.status === 409 && /nameAlreadyExists/i.test(text)) err.code = 'NAME_CONFLICT';
+    return err;
+}
+
+function uploadedItem(json, size, providerId) {
+    if (!json || !json.id) throw new Error('Graph upload response does not describe the uploaded item');
+    return {
+        id: json.id,
+        name: json.name,
+        type: 'file',
+        provider: providerId,
+        size: typeof json.size === 'number' ? json.size : size,
+        modifiedTime: json.lastModifiedDateTime,
+        webViewLink: json.webUrl
+    };
+}
+
+// Best effort, not awaited: an abandoned session is otherwise kept by the server until it
+// expires. Runs with its own timeout because the upload's signal may already be aborted.
+function cancelUploadSession(uploadUrl) {
+    Promise.resolve()
+        .then(() => fetchFn(uploadUrl, { method: 'DELETE', signal: AbortSignal.timeout(15000) }))
+        .then(r => r.arrayBuffer())
+        .catch(() => { /* ignore */ });
+}
+
 class OneDriveProvider extends CloudProvider {
     constructor(options = {}) {
         super('onedrive', 'OneDrive', options);
@@ -282,22 +320,34 @@ class OneDriveProvider extends CloudProvider {
         return { name, mimeType, size, stream: fileResp.body };
     }
 
-    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal }) {
+    // conflictBehavior: what to do when the folder already has an item with this name.
+    // 'rename' (default) keeps the existing item and gives the new one a free name, 'fail'
+    // rejects with code NAME_CONFLICT, 'replace' overwrites the existing item. Without it a
+    // simple PUT silently replaces, which made one distributed file overwrite another (CL-005).
+    // The returned item always comes from the upload response itself, never from a lookup by
+    // name: a lookup can find an older item, or one in another folder.
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, conflictBehavior = 'rename' }) {
         this._ensureConfigured();
+        if (!CONFLICT_BEHAVIORS.has(conflictBehavior)) {
+            throw new Error(`OneDrive uploadStream: unknown conflictBehavior "${conflictBehavior}"`);
+        }
+        if (!Number.isSafeInteger(size) || size < 0) {
+            throw new Error('OneDrive uploadStream requires the size in bytes');
+        }
         const accessToken = await this._getAccessToken();
 
         const safeName = (name || 'upload.bin').toString();
+        const itemPath = folderId === 'root'
+            ? `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(safeName)}:`
+            : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(folderId)}:/${encodeURIComponent(safeName)}:`;
 
-        // If size is small enough, use simple PUT /content.
-        // Graph docs: simple upload supports up to 4MB, but in practice can be higher; we'll keep 4MB.
+        // Graph docs: simple upload supports up to 4 MB.
         const SIMPLE_LIMIT = 4 * 1024 * 1024;
-        if (typeof size === 'number' && size <= SIMPLE_LIMIT) {
+        if (size <= SIMPLE_LIMIT) {
             const buf = await readStreamToBuffer(stream, SIMPLE_LIMIT + 1);
-            const url = folderId === 'root'
-                ? `https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(safeName)}:/content`
-                : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(folderId)}:/${encodeURIComponent(safeName)}:/content`;
+            if (buf.length !== size) throw uploadSizeMismatch(buf.length, size);
 
-            const resp = await fetchFn(url, {
+            const resp = await fetchFn(`${itemPath}/content?@microsoft.graph.conflictBehavior=${conflictBehavior}`, {
                 method: 'PUT',
                 headers: {
                     Authorization: `Bearer ${accessToken}`,
@@ -306,110 +356,79 @@ class OneDriveProvider extends CloudProvider {
                 body: buf,
                 signal
             });
-
-            if (!resp.ok) {
-                const text = await resp.text();
-                throw new Error(`Graph upload failed: ${resp.status} ${text}`);
-            }
-
-            const json = await resp.json();
-            return {
-                id: json.id,
-                name: json.name,
-                type: 'file',
-                provider: this.id,
-                size: typeof json.size === 'number' ? json.size : size,
-                modifiedTime: json.lastModifiedDateTime,
-                webViewLink: json.webUrl
-            };
+            if (!resp.ok) throw await graphUploadError('upload', resp);
+            return uploadedItem(await resp.json(), size, this.id);
         }
 
         // Large upload session
-        const createUrl = folderId === 'root'
-            ? 'https://graph.microsoft.com/v1.0/me/drive/root:/upload.bin:/createUploadSession'
-            : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(folderId)}:/upload.bin:/createUploadSession`;
-
-        // Replace placeholder name by putting it in the path segment (Graph requires it)
-        const sessionUrl = createUrl.replace('upload.bin', encodeURIComponent(safeName));
-
-        const sessionResp = await fetchFn(sessionUrl, {
+        const sessionResp = await fetchFn(`${itemPath}/createUploadSession`, {
             method: 'POST',
             headers: {
                 Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify({
-                item: { '@microsoft.graph.conflictBehavior': 'rename', name: safeName }
+                item: { '@microsoft.graph.conflictBehavior': conflictBehavior, name: safeName }
             }),
             signal
         });
-
-        if (!sessionResp.ok) {
-            const text = await sessionResp.text();
-            throw new Error(`Graph createUploadSession failed: ${sessionResp.status} ${text}`);
-        }
+        if (!sessionResp.ok) throw await graphUploadError('createUploadSession', sessionResp);
 
         const session = await sessionResp.json();
         const uploadUrl = session && session.uploadUrl;
         if (!uploadUrl) throw new Error('Graph upload session missing uploadUrl');
 
-        // Read in chunks and PUT with Content-Range.
-        // OneDrive commonly uses 5-10MB chunk sizes.
-        const CHUNK = 10 * 1024 * 1024;
-        if (typeof size !== 'number') throw new Error('OneDrive uploadStream requires size for large uploads');
+        try {
+            // PUT the stream in ranges with Content-Range. The upload URL carries its own
+            // credentials: Graph docs say not to send the Authorization header to it.
+            let offset = 0; // bytes sent
+            const sendRange = async (buf) => {
+                const putResp = await fetchFn(uploadUrl, {
+                    method: 'PUT',
+                    headers: {
+                        'Content-Length': String(buf.length),
+                        'Content-Range': `bytes ${offset}-${offset + buf.length - 1}/${size}`
+                    },
+                    body: buf,
+                    signal
+                });
+                offset += buf.length;
+                return putResp;
+            };
 
-        let offset = 0;
-        let partIndex = 0;
-        for await (const chunk of stream) {
-            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            // The server commits the file as soon as the last range arrives, so that range is
+            // held back until the stream has ended and its length is known to match: extra
+            // bytes after a complete range would otherwise leave a committed file behind.
+            let received = 0;
+            let pending = null;
+            for await (const chunk of stream) {
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                if (buf.length === 0) continue;
+                received += buf.length;
+                if (received > size) throw uploadSizeMismatch(received, size);
 
-            // If stream doesn't align to our chunk size, we still upload whatever we got.
-            const start = offset;
-            const end = offset + buf.length - 1;
-
-            const putResp = await fetchFn(uploadUrl, {
-                method: 'PUT',
-                headers: {
-                    'Content-Length': String(buf.length),
-                    'Content-Range': `bytes ${start}-${end}/${size}`
-                },
-                body: buf,
-                signal
-            });
-
-            if (!putResp.ok && putResp.status !== 202) {
-                const text = await putResp.text();
-                throw new Error(`Graph upload chunk failed: ${putResp.status} ${text}`);
+                if (pending) {
+                    const putResp = await sendRange(pending);
+                    if (putResp.status !== 202) {
+                        throw putResp.ok
+                            ? new Error(`Graph upload session committed early at ${offset} of ${size} bytes`)
+                            : await graphUploadError('upload chunk', putResp);
+                    }
+                    await putResp.arrayBuffer(); // more ranges expected; release the response
+                }
+                pending = buf;
             }
+            if (received !== size) throw uploadSizeMismatch(received, size);
 
-            offset += buf.length;
-            partIndex++;
-
-            // Best-effort: if we're buffering huge chunks from upstream, prevent runaway (not strict)
-            if (buf.length > CHUNK * 4) {
-                // no-op, just a guard comment
-            }
+            // Last range: 200/201 with the driveItem of the uploaded file.
+            const finalResp = await sendRange(pending);
+            if (finalResp.status === 202) throw new Error('Graph upload session still expects data after the last range');
+            if (!finalResp.ok) throw await graphUploadError('upload chunk', finalResp);
+            return uploadedItem(await finalResp.json(), size, this.id);
+        } catch (e) {
+            cancelUploadSession(uploadUrl);
+            throw e;
         }
-
-        // Final response may have item metadata, otherwise query root by name (simpler: call drive/root:/{name})
-        const finalResp = await fetchFn(`https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(safeName)}`,
-            { headers: { Authorization: `Bearer ${accessToken}` }, signal }
-        );
-        if (!finalResp.ok) {
-            const text = await finalResp.text();
-            throw new Error(`Graph upload finalize lookup failed: ${finalResp.status} ${text}`);
-        }
-
-        const finalJson = await finalResp.json();
-        return {
-            id: finalJson.id,
-            name: finalJson.name,
-            type: 'file',
-            provider: this.id,
-            size: typeof finalJson.size === 'number' ? finalJson.size : size,
-            modifiedTime: finalJson.lastModifiedDateTime,
-            webViewLink: finalJson.webUrl
-        };
     }
 
     async rename(fileId, newName) {
