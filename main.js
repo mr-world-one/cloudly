@@ -208,51 +208,75 @@ function createProgressStream({ jobId, label, totalBytes }) {
     });
 }
 
-let lastAuthTargetByProvider = { google: null, onedrive: null };
+// The OAuth callback server listens only while a sign-in is pending (CL-010): start-auth
+// starts it, and it closes once no disk waits for an answer any more (a few seconds later,
+// so the browser still gets the result page and its logo).
+const OAUTH_SERVER_LINGER_MS = 5000;
+let oauthServerStarting = null;
+
+function anySignInPending() {
+    return Object.values(vfs.adapters || {}).some(a => a && typeof a.hasPendingSignIn === 'function' && a.hasPendingSignIn());
+}
+
+function closeOAuthServerIfIdle() {
+    if (!oauthServer || oauthServerStarting || anySignInPending()) return;
+    const server = oauthServer;
+    oauthServer = null;
+    try {
+        server.close();
+        // Node 18 (Electron 25) keeps idle keep-alive connections of a closed server open.
+        if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+    } catch { /* ignore */ }
+    console.log('OAuth callback server closed: no sign-in is pending');
+}
+
+function scheduleOAuthServerCheck(delayMs = OAUTH_SERVER_LINGER_MS) {
+    const timer = setTimeout(closeOAuthServerIfIdle, Math.max(0, delayMs));
+    if (timer && typeof timer.unref === 'function') timer.unref();
+}
 
 async function ensureOAuthServer() {
     if (oauthServer) return oauthServer;
+    if (!oauthServerStarting) {
+        oauthServerStarting = startOAuthServer().finally(() => { oauthServerStarting = null; });
+    }
+    return await oauthServerStarting;
+}
 
+async function startOAuthServer() {
     const preferredPort = getOAuthCallbackPort();
 
     const tryStart = async (port) => {
         return await startOAuthCallbackServer({
             port,
-            onCallback: async ({ providerId, diskId, params }) => {
+            onCallback: async ({ providerId, params }) => {
                 try {
-                    // Prefer diskId encoded in state (multi-account safe)
-                    const st = params && params.state ? String(params.state) : '';
-                    let diskFromState = '';
-                    if (st.startsWith('cloudly:')) {
-                        // cloudly:<diskId>:<nonce>
-                        const parts = st.split(':');
-                        if (parts.length >= 3) diskFromState = parts[1];
+                    // The disk travels in state, "cloudly:<diskId>:<random>" (CL-010); the adapter
+                    // checks the whole value. Without such a state nothing can be routed or connected.
+                    const m = /^cloudly:([a-z]+-[1-9]\d*):[0-9a-f]{32}$/.exec(String((params && params.state) || ''));
+                    if (!m) {
+                        throw new Error('OAUTH_STATE_INVALID: this answer does not belong to a sign-in Cloudly started, so it was ignored.');
                     }
-
-                    const effectiveDiskId = (diskFromState || (diskId || '')).toString().trim();
-
-                    const targetDiskId = (effectiveDiskId && vfs.adapters && vfs.adapters[effectiveDiskId])
-                        ? effectiveDiskId
-                        : (providerId === 'google' ? lastAuthTargetByProvider.google : lastAuthTargetByProvider.onedrive);
-
-                    const adapter = (targetDiskId && vfs.adapters && vfs.adapters[targetDiskId])
-                        ? vfs.adapters[targetDiskId]
-                        : (vfs.adapters && vfs.adapters[providerId]);
-
-                    if (adapter && typeof adapter.completeAuth === 'function') {
-                        await adapter.completeAuth(params);
-                        if (win && !win.isDestroyed()) {
-                            win.webContents.send('auth-updated', { providerId: targetDiskId || providerId });
-                        }
-                    } else {
-                        console.warn('[oauth] No adapter to complete auth for', { providerId, effectiveDiskId, targetDiskId });
+                    const diskId = m[1];
+                    const adapter = vfs.adapters && vfs.adapters[diskId];
+                    if (!adapter || typeof adapter.completeAuth !== 'function') {
+                        console.warn('[oauth] No adapter to complete auth for', diskId);
                         // Usually the disk was removed while its sign-in page was open. Say so in
                         // the browser instead of showing a success page for a sign-in that went nowhere.
                         throw new Error('OAUTH_NO_DISK: this Cloudly disk no longer exists (it was probably removed), so nothing was connected. Add a disk in Cloudly and connect it again.');
                     }
+                    if (adapter.id !== providerId) {
+                        throw new Error('OAUTH_STATE_INVALID: this answer came back for a different cloud than the sign-in Cloudly started, so it was ignored.');
+                    }
+                    await adapter.completeAuth(params);
+                    if (win && !win.isDestroyed()) {
+                        win.webContents.send('auth-updated', { providerId: diskId });
+                    }
                 } catch (e) {
                     console.error('OAuth callback error', e);
                     throw e; // let callback server show error page
+                } finally {
+                    scheduleOAuthServerCheck();
                 }
             }
         });
@@ -373,7 +397,7 @@ app.whenReady().then(async () => {
         console.log('[paths] userData =', app.getPath('userData'));
     } catch { /* ignore */ }
 
-    await ensureOAuthServer();
+    // No OAuth server here: it runs only while a sign-in is pending (CL-010).
     createWindow();
     createTray();
 });
@@ -793,9 +817,7 @@ ipcMain.handle('remove-disk', async (_, { diskId }) => {
         } catch (e) {
             console.warn('[disks] could not drop the alias of', diskId, e && e.message);
         }
-        for (const k of Object.keys(lastAuthTargetByProvider)) {
-            if (lastAuthTargetByProvider[k] === diskId) lastAuthTargetByProvider[k] = null;
-        }
+        scheduleOAuthServerCheck(); // its sign-in, if one was pending, is gone with it
     }
     return { index: idx, disks: vfs.listDisks() };
 });
@@ -818,29 +840,21 @@ ipcMain.handle('provider-status', async (_, { providerId }) => {
 
 ipcMain.handle('start-auth', async (_, { providerId }) => {
     try {
-        await ensureOAuthServer();
-
+        // providerId is a disk id (e.g. google-2).
         const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
-        if (adapter && typeof adapter.startAuth === 'function') {
-            const prov = providerId.split('-')[0];
-            if (prov === 'google') lastAuthTargetByProvider.google = providerId;
-            if (prov === 'onedrive') lastAuthTargetByProvider.onedrive = providerId;
-
-            const url = await adapter.startAuth();
-            if (url) await shell.openExternal(url);
-            return url;
+        if (!adapter || typeof adapter.startAuth !== 'function') {
+            console.warn('[ipc] start-auth: no adapter for', providerId);
+            return null;
         }
 
-        // fallback: old provider-level auth
-        const adapter2 = vfs.adapters && vfs.adapters[providerId];
-        if (adapter2 && typeof adapter2.startAuth === 'function') {
-            const url = await adapter2.startAuth();
-            if (url) await shell.openExternal(url);
-            return url;
-        }
-
-        console.warn('[ipc] start-auth: no adapter for', providerId);
-        return null;
+        // The sign-in exists before the server listens, so an idle check cannot close the
+        // server in between. The server closes again when the sign-in expires unanswered.
+        const url = await adapter.startAuth();
+        await ensureOAuthServer();
+        const expiresAt = typeof adapter.pendingSignInExpiresAt === 'function' ? adapter.pendingSignInExpiresAt() : null;
+        if (expiresAt) scheduleOAuthServerCheck(expiresAt - Date.now() + 1000);
+        if (url) await shell.openExternal(url);
+        return url;
     } catch (e) {
         console.error('[ipc] start-auth failed', providerId, e);
         throw e;
@@ -852,6 +866,7 @@ ipcMain.handle('disconnect', async (_, { providerId }) => {
         const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
         if (adapter && typeof adapter.disconnect === 'function') {
             const ok = await adapter.disconnect();
+            scheduleOAuthServerCheck(); // disconnect also cancels an unfinished sign-in
             if (win && !win.isDestroyed()) {
                 win.webContents.send('auth-updated', { providerId });
             }

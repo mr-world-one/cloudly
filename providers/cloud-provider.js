@@ -1,8 +1,21 @@
+const { SIGN_IN_TTL_MS } = require('../services/oauth-signin.js');
+
 class CloudProvider {
     constructor(id, name, options = {}) {
         this.id = id;
         this.name = name;
         this.options = options;
+        // The sign-in started by startAuth() and not answered yet (CL-010).
+        this._signIn = null;
+        this.signInTtlMs = SIGN_IN_TTL_MS;
+    }
+
+    hasPendingSignIn() {
+        return !!this._signIn && Date.now() <= this._signIn.expiresAt;
+    }
+
+    pendingSignInExpiresAt() {
+        return this._signIn ? this._signIn.expiresAt : null;
     }
 
     // Возвращает массив файлов/папок в папке folderId

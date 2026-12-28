@@ -29,6 +29,8 @@ function base64Url(buf) {
         .replace(/=+$/g, '');
 }
 
+const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
+
 function createCodeVerifier() {
     return base64Url(crypto.randomBytes(32));
 }
@@ -163,9 +165,6 @@ class OneDriveProvider extends CloudProvider {
 
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
 
-        // bind OAuth flow to this disk via state
-        this._oauthState = this.accountKey ? `cloudly:${this.accountKey}:${Math.random().toString(16).slice(2)}` : null;
-
         this.clientId = resolveOAuthValue('onedrive', 'clientId', 'MS_CLIENT_ID');
         this.clientSecret = resolveOAuthValue('onedrive', 'clientSecret', 'MS_CLIENT_SECRET');
         this.redirectUri = resolveOAuthValue('onedrive', 'redirectUri', 'MS_REDIRECT_URI');
@@ -177,9 +176,6 @@ class OneDriveProvider extends CloudProvider {
         const cfgScopes = cfg.scopes;
         const rawScopes = process.env.MS_SCOPES || (Array.isArray(cfgScopes) ? cfgScopes.join(' ') : cfgScopes);
         this.scopes = parseScopes(rawScopes, ['offline_access', 'Files.ReadWrite']);
-
-        // PKCE (for public clients without secret)
-        this._pkce = null;
 
         // Pacing of upload fragment retries (instance fields so tests can shorten them).
         this.retryBaseDelayMs = 1000;
@@ -641,8 +637,10 @@ class OneDriveProvider extends CloudProvider {
     async startAuth() {
         this._ensureConfigured();
 
-        // regenerate state each time
-        this._oauthState = this.accountKey ? `cloudly:${this.accountKey}:${Math.random().toString(16).slice(2)}` : null;
+        // A new sign-in replaces an unfinished one (CL-010): random state, and PKCE (S256)
+        // always: Microsoft recommends it for public and confidential clients alike.
+        const verifier = createCodeVerifier();
+        this._signIn = newSignIn(this.accountKey, this.signInTtlMs, { verifier });
 
         const url = new URL(`https://login.microsoftonline.com/${this.tenant}/oauth2/v2.0/authorize`);
         url.searchParams.set('client_id', this.clientId);
@@ -650,17 +648,9 @@ class OneDriveProvider extends CloudProvider {
         url.searchParams.set('redirect_uri', this.redirectUri);
         url.searchParams.set('response_mode', 'query');
         url.searchParams.set('scope', this.scopes.join(' '));
-        if (this._oauthState) url.searchParams.set('state', this._oauthState);
-
-        // Public client (no secret) must use PKCE
-        if (!this.clientSecret) {
-            const verifier = createCodeVerifier();
-            const challenge = createCodeChallenge(verifier);
-            this._pkce = { verifier, challenge };
-
-            url.searchParams.set('code_challenge', challenge);
-            url.searchParams.set('code_challenge_method', 'S256');
-        }
+        url.searchParams.set('state', this._signIn.state);
+        url.searchParams.set('code_challenge', createCodeChallenge(verifier));
+        url.searchParams.set('code_challenge_method', 'S256');
 
         return url.toString();
     }
@@ -668,19 +658,10 @@ class OneDriveProvider extends CloudProvider {
     async completeAuth(params) {
         this._ensureConfigured();
 
-        const code = params && params.code;
-        if (!code) throw new Error('Missing "code"');
         const epoch = this._authEpoch;
-
-        const incomingState = params && params.state ? String(params.state) : '';
-        if (this.accountKey && incomingState) {
-            const expectedPrefix = `cloudly:${this.accountKey}:`;
-            if (!incomingState.startsWith(expectedPrefix)) {
-                const err = new Error('OAUTH_STATE_MISMATCH');
-                err.code = 'OAUTH_STATE_MISMATCH';
-                throw err;
-            }
-        }
+        // Only the answer to the sign-in started here, exactly once (CL-010).
+        const signIn = takePendingSignIn(this, params);
+        const code = String(params.code);
 
         const tokenUrl = `https://login.microsoftonline.com/${this.tenant}/oauth2/v2.0/token`;
 
@@ -691,15 +672,8 @@ class OneDriveProvider extends CloudProvider {
         body.set('redirect_uri', this.redirectUri);
         body.set('scope', this.scopes.join(' '));
 
-        if (this.clientSecret) {
-            body.set('client_secret', this.clientSecret);
-        } else {
-            const verifier = this._pkce && this._pkce.verifier;
-            if (!verifier) {
-                throw new Error('PKCE verifier missing. Start auth again.');
-            }
-            body.set('code_verifier', verifier);
-        }
+        body.set('code_verifier', signIn.verifier);
+        if (this.clientSecret) body.set('client_secret', this.clientSecret);
 
         const resp = await fetchFn(tokenUrl, {
             method: 'POST',
@@ -720,14 +694,13 @@ class OneDriveProvider extends CloudProvider {
         };
         this._authEpoch++;
         this._setToken(toStore);
-        this._pkce = null;
         return { ok: true };
     }
 
     async disconnect() {
         this._authEpoch++;
+        this._signIn = null; // an unfinished sign-in must not connect the disk afterwards
         this.tokenStore.delete(this.id, this.accountKey);
-        this._pkce = null;
         return true;
     }
 

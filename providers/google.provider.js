@@ -3,6 +3,7 @@ const { OAuth2Client } = require('google-auth-library');
 const { google } = require('googleapis');
 const { TokenStore } = require('../services/token-store.js');
 const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
+const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
 
 const GOOGLE_EXPORT_MAP = {
     'application/vnd.google-apps.document': [
@@ -67,9 +68,6 @@ class GoogleProvider extends CloudProvider {
 
         // accountKey identifies a specific connected account instance (e.g., google-1, google-2)
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
-
-        // bind OAuth flow to this disk via state
-        this._oauthState = this.accountKey ? `cloudly:${this.accountKey}:${Math.random().toString(16).slice(2)}` : null;
 
         this.clientId = resolveOAuthValue('google', 'clientId', 'GOOGLE_CLIENT_ID');
         this.clientSecret = resolveOAuthValue('google', 'clientSecret', 'GOOGLE_CLIENT_SECRET');
@@ -416,36 +414,27 @@ class GoogleProvider extends CloudProvider {
 
     async startAuth() {
         this._ensureConfigured();
-        // regenerate state each time to avoid reuse
-        this._oauthState = this.accountKey ? `cloudly:${this.accountKey}:${Math.random().toString(16).slice(2)}` : null;
+        // A new sign-in replaces an unfinished one (CL-010): random state, PKCE (S256).
+        const { codeVerifier, codeChallenge } = await this.oauth2.generateCodeVerifierAsync();
+        this._signIn = newSignIn(this.accountKey, this.signInTtlMs, { verifier: codeVerifier });
 
         return this.oauth2.generateAuthUrl({
             access_type: 'offline',
             prompt: 'consent',
             scope: this.scopes,
-            ...(this._oauthState ? { state: this._oauthState } : {})
+            state: this._signIn.state,
+            code_challenge_method: 'S256',
+            code_challenge: codeChallenge
         });
     }
 
     async completeAuth(params) {
         this._ensureConfigured();
-        const code = params && params.code;
-        if (!code) throw new Error('Missing "code"');
         const epoch = this._authEpoch;
+        // Only the answer to the sign-in started here, exactly once (CL-010).
+        const signIn = takePendingSignIn(this, params);
 
-        // If state is present, ensure this callback is for this disk/account.
-        const incomingState = params && params.state ? String(params.state) : '';
-        if (this.accountKey && incomingState) {
-            // accept any state that is clearly for this accountKey
-            const expectedPrefix = `cloudly:${this.accountKey}:`;
-            if (!incomingState.startsWith(expectedPrefix)) {
-                const err = new Error('OAUTH_STATE_MISMATCH');
-                err.code = 'OAUTH_STATE_MISMATCH';
-                throw err;
-            }
-        }
-
-        const { tokens } = await this.oauth2.getToken(code);
+        const { tokens } = await this.oauth2.getToken({ code: String(params.code), codeVerifier: signIn.verifier });
         if (epoch !== this._authEpoch) {
             const err = new Error('OAUTH_SUPERSEDED: the disk was disconnected, removed or signed in again while this sign-in was finishing; nothing was saved.');
             err.code = 'OAUTH_SUPERSEDED';
@@ -458,6 +447,7 @@ class GoogleProvider extends CloudProvider {
 
     async disconnect() {
         this._authEpoch++;
+        this._signIn = null; // an unfinished sign-in must not connect the disk afterwards
         this.tokenStore.delete(this.id, this.accountKey);
         return true;
     }
