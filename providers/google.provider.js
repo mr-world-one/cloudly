@@ -233,7 +233,7 @@ class GoogleProvider extends CloudProvider {
         }
     }
 
-    async downloadStream(fileId) {
+    async downloadStream(fileId, { signal } = {}) {
         this._ensureConfigured();
         this._ensureConnected();
 
@@ -244,7 +244,7 @@ class GoogleProvider extends CloudProvider {
             const meta = await drive.files.get({
                 fileId,
                 fields: 'id,name,mimeType,size'
-            });
+            }, { signal });
 
             const originalName = meta.data.name || 'download';
             const originalMime = meta.data.mimeType || 'application/octet-stream';
@@ -257,7 +257,7 @@ class GoogleProvider extends CloudProvider {
                 try {
                     const exportRes = await drive.files.export(
                         { fileId, mimeType: exp.mimeType },
-                        { responseType: 'stream' }
+                        { responseType: 'stream', signal }
                     );
 
                     return {
@@ -281,7 +281,7 @@ class GoogleProvider extends CloudProvider {
             // Binary content
             const res = await drive.files.get(
                 { fileId, alt: 'media' },
-                { responseType: 'stream' }
+                { responseType: 'stream', signal }
             );
 
             return { name: originalName, mimeType: originalMime, size, stream: res.data };
@@ -290,7 +290,7 @@ class GoogleProvider extends CloudProvider {
         }
     }
 
-    async uploadStream({ folderId = 'root', name, mimeType, stream }) {
+    async uploadStream({ folderId = 'root', name, mimeType, stream, signal }) {
         this._ensureConfigured();
         this._ensureConnected();
 
@@ -309,7 +309,7 @@ class GoogleProvider extends CloudProvider {
                     body: stream
                 },
                 fields: 'id,name,mimeType,size,modifiedTime,webViewLink'
-            });
+            }, { signal });
 
             return {
                 id: res.data.id,

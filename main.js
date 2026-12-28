@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const dotenv = require('dotenv');
 const archiver = require('archiver');
 const { pipeline, finished } = require('stream/promises');
+const { once } = require('events');
 const { Transform } = require('stream');
 const sanitizeFilename = require('sanitize-filename');
 const mime = require('mime-types');
@@ -13,7 +14,7 @@ const mime = require('mime-types');
 const { VirtualFS } = require('./services/vfs.service.js');
 const { startOAuthCallbackServer } = require('./services/oauth-callback-server.js');
 const { getOAuthCallbackPort } = require('./services/config.js');
-const { toNodeReadable, chainStreams } = require('./services/stream-utils.js');
+const { toNodeReadable, chainStreams, createTransferWatchdog } = require('./services/stream-utils.js');
 
 dotenv.config();
 
@@ -36,6 +37,60 @@ function newJob() {
     jobs.set(id, { canceled: false });
     lastProgressAt.set(id, 0);
     return id;
+}
+
+function isJobCanceled(jobId) {
+    const j = jobs.get(jobId);
+    return !!(j && j.canceled);
+}
+
+// Opens a provider download supervised by a watchdog: cancel aborts it promptly and a dead
+// connection (no data for vfs.stallTimeoutMs) fails it instead of hanging forever.
+// Returns { meta, stream, watchdog }; the caller must call closeDownload() when done.
+async function openDownload(disk, fileId, jobId, label) {
+    const watchdog = createTransferWatchdog({
+        isCanceled: () => isJobCanceled(jobId),
+        stallTimeoutMs: vfs.stallTimeoutMs,
+        label
+    });
+    watchdog.arm();
+    try {
+        const meta = await vfs.downloadStream(disk, fileId, { signal: watchdog.signal });
+        const stream = watchdog.attach(toNodeReadable(meta && meta.stream));
+        if (watchdog.reason) throw watchdog.reason;
+        return { meta, stream, watchdog };
+    } catch (e) {
+        const reason = watchdog.reason;
+        watchdog.dispose();
+        throw reason || e;
+    }
+}
+
+function closeDownload(dl) {
+    if (!dl) return;
+    dl.watchdog.dispose(); // releases the HTTP request if it is still in flight
+    if (dl.stream && !dl.stream.destroyed) dl.stream.destroy();
+}
+
+// Uploads a local file stream. Cancel or a local read error must abort the HTTP request
+// itself: googleapis forwards the body with .pipe(), so a failed body alone leaves the
+// request (and this handler) waiting forever.
+async function uploadLocalStream(disk, { filePath, folderId, name, mimeType, size, jobId, label }) {
+    const source = fs.createReadStream(filePath);
+    const prog = createProgressStream({ jobId, label, totalBytes: size });
+    const watchdog = createTransferWatchdog({ isCanceled: () => isJobCanceled(jobId) });
+    // A premature close means the provider stopped reading on its own; it reports its own error.
+    const body = watchdog.attach(chainStreams(source, prog, (err) => {
+        if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') watchdog.abort(err);
+    }));
+    try {
+        return await vfs.uploadStream(disk, { folderId, name, mimeType, size, stream: body, signal: watchdog.signal });
+    } catch (e) {
+        throw watchdog.reason || e;
+    } finally {
+        watchdog.dispose();
+        source.destroy(); // release the file handle even if the provider stopped reading early
+    }
 }
 
 function cancelJob(id) {
@@ -448,10 +503,12 @@ ipcMain.handle('download-distributed-saveas', async (_, { disk, manifestFileId, 
 ipcMain.handle('download-file-saveas', async (_, { disk, fileId }) => {
     const jobId = newJob();
     let outPath = null;
+    let dl = null;
 
     try {
-        const streamResRaw = await vfs.downloadStream(disk, fileId);
-        const streamRes = { ...streamResRaw, stream: toNodeReadable(streamResRaw.stream) };
+        dl = await openDownload(disk, fileId, jobId, 'save as');
+        dl.watchdog.disarm(); // nothing is read while the Save dialog is open
+        const streamRes = { ...dl.meta, stream: dl.stream };
 
         const defaultPath = path.join(app.getPath('downloads'), safeFilename(streamRes.name));
 
@@ -473,12 +530,14 @@ ipcMain.handle('download-file-saveas', async (_, { disk, fileId }) => {
         const out = fs.createWriteStream(outPath);
         const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${streamRes.name}`, totalBytes: streamRes.size });
 
-        await pipeline(streamRes.stream, prog, out);
+        dl.watchdog.arm();
+        await pipeline(streamRes.stream, dl.watchdog.activityTap(), prog, out);
 
         sendProgress({ jobId, label: `I18N:transfer.downloaded/${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
         finishJob(jobId);
         return { ok: true, path: outPath, mimeType: streamRes.mimeType, name: path.basename(outPath), jobId };
-    } catch (e) {
+    } catch (err) {
+        const e = (dl && dl.watchdog.reason) || err;
         if (String(e.message || e).includes('CANCELED')) {
             tryUnlink(outPath);
             sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
@@ -490,6 +549,8 @@ ipcMain.handle('download-file-saveas', async (_, { disk, fileId }) => {
         sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
+    } finally {
+        closeDownload(dl); // also when the dialog was canceled: releases the open request
     }
 });
 
@@ -498,7 +559,6 @@ ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderN
     let outPath = null;
     let output = null;
     let archive = null;
-    const entryStreams = [];
 
     try {
         const rootName = safeFilename(folderName || 'folder');
@@ -546,25 +606,30 @@ ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderN
 
         sendProgress({ jobId, label: `I18N:transfer.zipping/${rootName}`, fileIndex: 0, totalFiles, done: false });
 
+        // One download at a time: open the next file only after archiver has consumed the
+        // current one (CL-024), so a stalled connection can be told from a queued entry.
         let idx = 0;
         for (const f of files) {
-            const j = jobs.get(jobId);
-            if (j && j.canceled) throw new Error('CANCELED');
+            if (isJobCanceled(jobId)) throw new Error('CANCELED');
             if (zipError) throw zipError;
 
             idx++;
             const display = f.relPath || f.name || 'file';
             sendProgress({ jobId, label: `I18N:transfer.adding/${display}`, fileIndex: idx, totalFiles, done: false });
 
-            const streamResRaw = await vfs.downloadStream(disk, f.id);
-            const nodeStream = toNodeReadable(streamResRaw.stream);
-            entryStreams.push(nodeStream);
+            const dl = await openDownload(disk, f.id, jobId, display);
+            try {
+                const zipPath = safeZipPath(f.relPath || dl.meta.name || f.name || 'file');
+                const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${display}`, totalBytes: dl.meta.size });
 
-            const zipPath = safeZipPath(f.relPath || streamResRaw.name || f.name || 'file');
-            const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${display}`, totalBytes: streamResRaw.size });
-
-            archive.append(chainStreams(nodeStream, prog, failZip), { name: zipPath });
+                const entryDone = once(archive, 'entry');
+                archive.append(chainStreams(dl.stream, dl.watchdog.activityTap(), prog, failZip), { name: zipPath });
+                await Promise.race([entryDone, done]);
+            } finally {
+                closeDownload(dl); // the watchdog's abort reason reaches us through failZip
+            }
         }
+        if (zipError) throw zipError;
 
         await Promise.all([archive.finalize(), done]);
 
@@ -573,9 +638,6 @@ ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderN
         return { ok: true, path: outPath, name: path.basename(outPath), jobId };
     } catch (e) {
         // Stop everything still running and close the output file before deleting it.
-        for (const s of entryStreams) {
-            try { s.destroy(); } catch { /* ignore */ }
-        }
         if (archive) {
             try { archive.abort(); } catch { /* ignore */ }
         }
@@ -607,17 +669,19 @@ ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
 
     const jobId = newJob();
     let tmpPath = null;
+    let dl = null;
 
     try {
-        const streamResRaw = await vfs.downloadStream(disk, fileId);
-        const stream = toNodeReadable(streamResRaw.stream);
+        dl = await openDownload(disk, fileId, jobId, 'drag');
+        const streamResRaw = dl.meta;
+        const stream = dl.stream;
 
         tmpPath = uniqueTempPath(streamResRaw.name);
 
         sendProgress({ jobId, label: `Preparing drag ${streamResRaw.name}`, transferred: 0, total: streamResRaw.size, done: false });
         const out = fs.createWriteStream(tmpPath);
         const prog = createProgressStream({ jobId, label: `Preparing drag ${streamResRaw.name}`, totalBytes: streamResRaw.size });
-        await pipeline(stream, prog, out);
+        await pipeline(stream, dl.watchdog.activityTap(), prog, out);
 
         sendProgress({ jobId, label: `Ready to drag ${streamResRaw.name}`, done: true });
         finishJob(jobId);
@@ -634,7 +698,8 @@ ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
         }
 
         return { ok: true, path: tmpPath, name: path.basename(tmpPath), jobId };
-    } catch (e) {
+    } catch (err) {
+        const e = (dl && dl.watchdog.reason) || err;
         const msg = String((e && e.message) ? e.message : e);
 
         if (msg.includes('CANCELED')) {
@@ -656,6 +721,8 @@ ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
         sendProgress({ jobId, label: 'Error', error: msg, done: true });
         finishJob(jobId);
         throw e;
+    } finally {
+        closeDownload(dl);
     }
 });
 
@@ -864,22 +931,7 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
         sendProgress({ jobId, label, transferred: 0, total: size, done: false });
 
         if (canFit && !forceDistributed) {
-            const stream = fs.createReadStream(filePath);
-            const prog = createProgressStream({ jobId, label, totalBytes: size });
-
-            let up;
-            try {
-                up = await vfs.uploadStream(disk, {
-                    folderId: 'root',
-                    name,
-                    mimeType,
-                    size,
-                    stream: chainStreams(stream, prog)
-                });
-            } finally {
-                // Release the file handle even if the provider stopped reading early.
-                stream.destroy();
-            }
+            const up = await uploadLocalStream(disk, { filePath, folderId: 'root', name, mimeType, size, jobId, label });
 
             sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
             finishJob(jobId);
@@ -1009,10 +1061,11 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
 ipcMain.handle('download-file', async (_, { disk, fileId }) => {
     const jobId = newJob();
     let tmpPath = null;
+    let dl = null;
 
     try {
-        const streamResRaw = await vfs.downloadStream(disk, fileId);
-        const streamRes = { ...streamResRaw, stream: toNodeReadable(streamResRaw.stream) };
+        dl = await openDownload(disk, fileId, jobId, 'download');
+        const streamRes = { ...dl.meta, stream: dl.stream };
 
         tmpPath = uniqueTempPath(streamRes.name);
 
@@ -1022,7 +1075,8 @@ ipcMain.handle('download-file', async (_, { disk, fileId }) => {
         const out = fs.createWriteStream(tmpPath);
         const prog = createProgressStream({ jobId, label, totalBytes: streamRes.size });
 
-        await pipeline(streamRes.stream, prog, out);
+        await pipeline(streamRes.stream, dl.watchdog.activityTap(), prog, out);
+        closeDownload(dl);
 
         sendProgress({ jobId, label: `Opened ${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
         finishJob(jobId);
@@ -1031,7 +1085,8 @@ ipcMain.handle('download-file', async (_, { disk, fileId }) => {
         await shell.openPath(tmpPath);
 
         return { ok: true, path: tmpPath, name: streamRes.name, jobId };
-    } catch (e) {
+    } catch (err) {
+        const e = (dl && dl.watchdog.reason) || err;
         if (String(e.message || e).includes('CANCELED')) {
             tryUnlink(tmpPath);
             sendProgress({ jobId, label: 'Canceled', done: true });
@@ -1043,6 +1098,8 @@ ipcMain.handle('download-file', async (_, { disk, fileId }) => {
         sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
+    } finally {
+        closeDownload(dl);
     }
 });
 
@@ -1192,20 +1249,7 @@ async function uploadLocalEntry({ disk, parentFolderId, localPath, jobId, prefix
     sendProgress({ jobId, label, transferred: 0, total: size, done: false });
 
     if (canFit) {
-        const stream = fs.createReadStream(localPath);
-        const prog = createProgressStream({ jobId, label, totalBytes: size });
-
-        try {
-            await vfs.uploadStream(disk, {
-                folderId: parentFolderId || 'root',
-                name,
-                mimeType,
-                size,
-                stream: chainStreams(stream, prog)
-            });
-        } finally {
-            stream.destroy();
-        }
+        await uploadLocalStream(disk, { filePath: localPath, folderId: parentFolderId || 'root', name, mimeType, size, jobId, label });
 
         sendProgress({ jobId, label: `Uploaded ${name}`, transferred: size, total: size, done: false });
         return;

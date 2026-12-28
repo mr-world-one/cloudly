@@ -250,13 +250,14 @@ class OneDriveProvider extends CloudProvider {
         return { name, mimeType, base64 };
     }
 
-    async downloadStream(fileId) {
+    async downloadStream(fileId, { signal } = {}) {
         this._ensureConfigured();
         const accessToken = await this._getAccessToken();
 
         const metaUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}?$select=id,name,file,size`;
         const metaResp = await fetchFn(metaUrl, {
-            headers: { Authorization: `Bearer ${accessToken}` }
+            headers: { Authorization: `Bearer ${accessToken}` },
+            signal
         });
         if (!metaResp.ok) {
             const text = await metaResp.text();
@@ -269,7 +270,8 @@ class OneDriveProvider extends CloudProvider {
 
         const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}/content`;
         const fileResp = await fetchFn(contentUrl, {
-            headers: { Authorization: `Bearer ${accessToken}` }
+            headers: { Authorization: `Bearer ${accessToken}` },
+            signal
         });
 
         if (!fileResp.ok) {
@@ -280,7 +282,7 @@ class OneDriveProvider extends CloudProvider {
         return { name, mimeType, size, stream: fileResp.body };
     }
 
-    async uploadStream({ folderId = 'root', name, mimeType, stream, size }) {
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal }) {
         this._ensureConfigured();
         const accessToken = await this._getAccessToken();
 
@@ -301,7 +303,8 @@ class OneDriveProvider extends CloudProvider {
                     Authorization: `Bearer ${accessToken}`,
                     'Content-Type': mimeType || 'application/octet-stream'
                 },
-                body: buf
+                body: buf,
+                signal
             });
 
             if (!resp.ok) {
@@ -337,7 +340,8 @@ class OneDriveProvider extends CloudProvider {
             },
             body: JSON.stringify({
                 item: { '@microsoft.graph.conflictBehavior': 'rename', name: safeName }
-            })
+            }),
+            signal
         });
 
         if (!sessionResp.ok) {
@@ -369,7 +373,8 @@ class OneDriveProvider extends CloudProvider {
                     'Content-Length': String(buf.length),
                     'Content-Range': `bytes ${start}-${end}/${size}`
                 },
-                body: buf
+                body: buf,
+                signal
             });
 
             if (!putResp.ok && putResp.status !== 202) {
@@ -388,7 +393,7 @@ class OneDriveProvider extends CloudProvider {
 
         // Final response may have item metadata, otherwise query root by name (simpler: call drive/root:/{name})
         const finalResp = await fetchFn(`https://graph.microsoft.com/v1.0/me/drive/root:/${encodeURIComponent(safeName)}`,
-            { headers: { Authorization: `Bearer ${accessToken}` } }
+            { headers: { Authorization: `Bearer ${accessToken}` }, signal }
         );
         if (!finalResp.ok) {
             const text = await finalResp.text();

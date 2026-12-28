@@ -4,7 +4,8 @@ const { OneDriveProvider } = require('../providers/onedrive.provider.js');
 const { Readable } = require('stream');
 const crypto = require('crypto');
 const fs = require('fs');
-const { toNodeReadable } = require('./stream-utils.js');
+const path = require('path');
+const { toNodeReadable, createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('./stream-utils.js');
 
 class VirtualFS {
     constructor() {
@@ -15,6 +16,9 @@ class VirtualFS {
 
         this._counters = {};
         this.disks = [];
+
+        // A download that delivers no data for this long is treated as a dead connection.
+        this.stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS;
 
         // adapters are per-disk now: key is diskId (e.g. google-1), plus a fallback per provider
         this.adapters = {};
@@ -175,12 +179,12 @@ class VirtualFS {
         return await adapter.download(fileId);
     }
 
-    async downloadStream(disk, fileId) {
+    async downloadStream(disk, fileId, { signal } = {}) {
         if (!disk) throw new Error('Missing disk');
         const adapter = this.adapters[disk];
 
         if (adapter && typeof adapter.downloadStream === 'function') {
-            return await adapter.downloadStream(fileId);
+            return await adapter.downloadStream(fileId, { signal });
         }
 
         const dl = await this.download(disk, fileId);
@@ -220,13 +224,13 @@ class VirtualFS {
         return await adapter.getQuota();
     }
 
-    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream }) {
+    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal }) {
         if (!disk) throw new Error('Missing disk');
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.uploadStream !== 'function') {
             throw new Error('Upload is not supported for this provider');
         }
-        return await adapter.uploadStream({ folderId, name, mimeType, size, stream });
+        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal });
     }
 
     async deleteFile(disk, fileId) {
@@ -531,7 +535,7 @@ class VirtualFS {
         // overwritten by the next replica.
         const chunks = validateManifestLayout(manifest);
         const shouldCancel = typeof isCanceled === 'function' ? isCanceled : () => false;
-        const tmpPath = `${outPath}.${crypto.randomBytes(6).toString('hex')}.cloudly-partial`;
+        const tmpPath = partialPathFor(outPath);
 
         const fh = await fs.promises.open(tmpPath, 'wx');
         let fhClosed = false;
@@ -549,7 +553,9 @@ class VirtualFS {
                         ok = true;
                         break;
                     } catch (e) {
-                        if (e && e.message === 'CANCELED') throw e;
+                        // Cancel and local disk errors (e.g. ENOSPC) are not the replica's fault:
+                        // trying the next replica would only download the same bytes again.
+                        if (e && (e.message === 'CANCELED' || e.code === 'LOCAL_WRITE_FAILED')) throw e;
                         failures.push(`${r.diskId}: ${e && e.message ? e.message : e}`);
                     }
                 }
@@ -566,7 +572,7 @@ class VirtualFS {
 
             await fh.close();
             fhClosed = true;
-            await fs.promises.rename(tmpPath, outPath);
+            await renameWithRetry(tmpPath, outPath);
             return true;
         } catch (e) {
             if (!fhClosed) {
@@ -580,17 +586,30 @@ class VirtualFS {
     async _writeChunkReplicaAt(fh, ch, replica, shouldCancel) {
         // Downloads one replica of a chunk into fh at [ch.start, ch.end]; throws unless the
         // replica has exactly ch.size bytes and (when recorded) the expected sha256.
-        const res = await this.downloadStream(replica.diskId, replica.providerFileId);
-        const stream = toNodeReadable(res && res.stream);
+        // The watchdog makes cancel prompt and turns a dead connection (no data for
+        // stallTimeoutMs, including while waiting for response headers) into an error, so
+        // the next replica is tried instead of waiting forever.
+        const wd = createTransferWatchdog({
+            isCanceled: shouldCancel,
+            stallTimeoutMs: this.stallTimeoutMs,
+            label: `chunk ${ch.idx + 1}`
+        });
+        wd.arm();
 
         const hasher = crypto.createHash('sha256');
         let received = 0;
+        let stream = null;
         try {
+            const res = await this.downloadStream(replica.diskId, replica.providerFileId, { signal: wd.signal });
+            stream = wd.attach(toNodeReadable(res && res.stream));
+            if (wd.reason) throw wd.reason;
+
             if (res && typeof res.size === 'number' && res.size !== ch.size) {
                 throw new Error(`CHUNK_SIZE_MISMATCH idx=${ch.idx}: replica has ${res.size} bytes, expected ${ch.size}`);
             }
 
             for await (const piece of stream) {
+                wd.touch();
                 if (shouldCancel()) throw new Error('CANCELED');
 
                 const buf = Buffer.isBuffer(piece) ? piece : Buffer.from(piece.buffer, piece.byteOffset, piece.byteLength);
@@ -601,14 +620,26 @@ class VirtualFS {
                 hasher.update(buf);
                 let off = 0;
                 while (off < buf.length) {
-                    const { bytesWritten } = await fh.write(buf, off, buf.length - off, ch.start + received + off);
+                    let bytesWritten;
+                    try {
+                        ({ bytesWritten } = await fh.write(buf, off, buf.length - off, ch.start + received + off));
+                    } catch (e) {
+                        const err = new Error(`LOCAL_WRITE_FAILED: ${e && e.message ? e.message : e}`);
+                        err.code = 'LOCAL_WRITE_FAILED';
+                        err.cause = e;
+                        throw err;
+                    }
                     off += bytesWritten;
+                    wd.touch();
                 }
                 received += buf.length;
             }
+        } catch (e) {
+            // An abort surfaces as a provider-specific AbortError; report the real reason.
+            throw (wd.reason && e && e.code !== 'LOCAL_WRITE_FAILED') ? wd.reason : e;
         } finally {
-            // Release the connection if we stopped early (error, cancel, size mismatch).
-            if (typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy();
+            wd.dispose(); // also releases the HTTP request if we stopped early
+            if (stream && typeof stream.destroy === 'function' && !stream.destroyed) stream.destroy();
         }
 
         if (received !== ch.size) {
@@ -967,14 +998,39 @@ function errMessage(e) {
     return e && e.message ? e.message : String(e);
 }
 
-// "Already gone" across providers: gaxios (Google) sets code/status 404, the OneDrive
-// provider puts the HTTP status into the message ("Graph delete failed: 404 ...").
+// "Already gone", decided by HTTP status only: gaxios (Google) sets status 404, the OneDrive
+// provider formats errors as "Graph <operation> failed: <status> <body>". Free-text matching
+// is deliberately avoided: e.g. "AADSTS700016: Application ... was not found" is an auth
+// error, and treating it as "deleted" would drop manifests while the parts still exist.
 function isNotFoundError(e) {
     if (!e) return false;
-    const status = e.code ?? e.status ?? (e.response && e.response.status);
+    const status = e.status ?? (e.response && e.response.status) ?? e.code;
     if (Number(status) === 404) return true;
-    const msg = errMessage(e);
-    return /\b404\b/.test(msg) || /itemNotFound/i.test(msg) || /\bnot[ _-]?found\b/i.test(msg);
+    return /^Graph [A-Za-z ]+ failed: 404\b/.test(errMessage(e));
+}
+
+// Temp file next to outPath for reconstruction. The stem is shortened so the name stays
+// within the 255-character filename limit even for long target names.
+function partialPathFor(outPath) {
+    const base = Array.from(path.basename(outPath)).slice(0, 100).join('');
+    return path.join(path.dirname(outPath), `${base}.${crypto.randomBytes(6).toString('hex')}.cloudly-partial`);
+}
+
+// On Windows a just-closed file is often briefly locked by antivirus or the indexer, which
+// makes rename fail with EPERM/EACCES/EBUSY; retry for a few seconds before giving up.
+async function renameWithRetry(from, to) {
+    const retryable = new Set(['EPERM', 'EACCES', 'EBUSY']);
+    let delay = 50;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            await fs.promises.rename(from, to);
+            return;
+        } catch (e) {
+            if (!retryable.has(e && e.code) || attempt >= 8) throw e;
+            await new Promise(r => setTimeout(r, delay));
+            delay = Math.min(delay * 2, 1000);
+        }
+    }
 }
 
 function uniqueTargets(targets) {
@@ -1016,7 +1072,8 @@ function validateManifestLayout(manifest) {
         throw new Error('MANIFEST_INVALID: missing chunks');
     }
 
-    const chunks = [...manifest.chunks].sort((a, b) => (a && b ? a.idx - b.idx : 0));
+    // Order by byte offset: that is what must be contiguous (idx is only used in messages).
+    const chunks = [...manifest.chunks].sort((a, b) => ((a && a.start) || 0) - ((b && b.start) || 0));
     let expectedStart = 0;
     for (const ch of chunks) {
         const ok = ch
