@@ -625,51 +625,104 @@ class VirtualFS {
     }
 
     async deleteDistributedByManifestFileId(disk, manifestFileId) {
-        // Loads manifest from the disk where user clicked, then deletes:
-        // - all chunk replicas referenced in manifest
-        // - all manifest replicas (best-effort)
+        // Deletes exactly one distributed object: the parts listed in the clicked manifest and
+        // the copies of that manifest. A same-name manifest on another disk is treated as a
+        // copy only if it has the same objectId (two different files can share a name).
+        // Parts are deleted first; if any part cannot be deleted, all manifests are kept so
+        // the file stays visible and the user can retry (otherwise the remaining parts would
+        // become invisible orphans). A part or manifest that is already gone counts as deleted.
         const manifest = await this.loadManifestByFileId(disk, manifestFileId);
+        const objectId = manifest.objectId || null;
 
-        const targets = [];
-        for (const ch of (manifest.chunks || [])) {
-            for (const r of (ch.replicas || [])) {
-                if (!r || !r.diskId || !r.providerFileId) continue;
-                targets.push({ diskId: r.diskId, fileId: r.providerFileId });
-            }
-        }
-
-        // Delete manifest replicas if present. We don't store them in manifest itself; best-effort: also delete the clicked manifest fileId.
-        targets.push({ diskId: disk, fileId: manifestFileId });
-
-        // Best-effort remove possible copies of manifest on other disks by name.
-        const manifestName = `${manifest.filename}.cloudly.manifest.json`;
-        for (const d of this.listDisks().map(x => x.id)) {
-            try {
-                const files = await this.listFiles(d, 'root', { pageSize: 200 });
-                const items = (files && files.items) ? files.items : [];
-                for (const it of items) {
-                    if (it.type === 'file' && it.name === manifestName) {
-                        targets.push({ diskId: d, fileId: it.id });
-                    }
-                }
-            } catch {
-                // ignore
-            }
-        }
-
-        // Deduplicate
-        const uniq = new Map();
-        for (const t of targets) {
-            const k = `${t.diskId}:${t.fileId}`;
-            if (!uniq.has(k)) uniq.set(k, t);
-        }
-
-        const results = await Promise.allSettled(
-            [...uniq.values()].map(t => this.deleteFile(t.diskId, t.fileId))
+        const partTargets = uniqueTargets(
+            (manifest.chunks || []).flatMap(ch => (ch && Array.isArray(ch.replicas) ? ch.replicas : []))
+                .filter(r => r && r.diskId && r.providerFileId)
+                .map(r => ({ diskId: r.diskId, fileId: r.providerFileId }))
         );
 
-        const ok = results.some(r => r.status === 'fulfilled');
-        return { ok, deleted: [...uniq.values()].length };
+        // Fail before deleting anything if some parts live on disks that are not added.
+        const missingDisks = [...new Set(partTargets.map(t => t.diskId))].filter(d => !this.adapters[d]);
+        if (missingDisks.length > 0) {
+            const err = new Error(`DISTRIBUTED_DELETE_DISK_MISSING: parts of this file are stored on disks that are not added in Cloudly: ${missingDisks.join(', ')}. Nothing was deleted.`);
+            err.code = 'DISTRIBUTED_DELETE_DISK_MISSING';
+            throw err;
+        }
+
+        const warnings = [];
+        const manifestTargets = [{ diskId: disk, fileId: manifestFileId }];
+        const manifestName = `${manifest.filename}.cloudly.manifest.json`;
+
+        for (const d of this.listDisks().map(x => x.id)) {
+            let items;
+            try {
+                items = await this._listAllChildren(d, 'root');
+            } catch (e) {
+                warnings.push(`${d}: could not list root to find manifest copies: ${errMessage(e)}`);
+                continue;
+            }
+
+            for (const it of items) {
+                if (!it || it.type !== 'file' || it.name !== manifestName) continue;
+                if (d === disk && it.id === manifestFileId) continue;
+                if (!objectId) {
+                    warnings.push(`${d}/${it.id}: kept, the manifest has no objectId to compare`);
+                    continue;
+                }
+                try {
+                    const other = await this.loadManifestByFileId(d, it.id);
+                    if (other.objectId === objectId) {
+                        manifestTargets.push({ diskId: d, fileId: it.id });
+                    }
+                } catch (e) {
+                    warnings.push(`${d}/${it.id}: kept, could not verify it: ${errMessage(e)}`);
+                }
+            }
+        }
+
+        const partResults = await mapWithConcurrency(partTargets, 4, t => this.deleteFile(t.diskId, t.fileId));
+        const failedParts = partTargets
+            .map((t, i) => ({ ...t, reason: partResults[i] }))
+            .filter(x => x.reason && !isNotFoundError(x.reason));
+
+        if (failedParts.length > 0) {
+            const err = new Error(`DISTRIBUTED_DELETE_INCOMPLETE: ${failedParts.length} of ${partTargets.length} parts could not be deleted, the file was kept so the delete can be retried. First error: ${errMessage(failedParts[0].reason)}`);
+            err.code = 'DISTRIBUTED_DELETE_INCOMPLETE';
+            throw err;
+        }
+
+        const uniqManifests = uniqueTargets(manifestTargets);
+        const manifestResults = await mapWithConcurrency(uniqManifests, 4, t => this.deleteFile(t.diskId, t.fileId));
+        const failedManifests = uniqManifests
+            .map((t, i) => ({ ...t, reason: manifestResults[i] }))
+            .filter(x => x.reason && !isNotFoundError(x.reason));
+
+        if (failedManifests.some(x => x.diskId === disk && x.fileId === manifestFileId)) {
+            const err = new Error(`DISTRIBUTED_DELETE_INCOMPLETE: the parts were deleted but the manifest could not be: ${errMessage(failedManifests[0].reason)}`);
+            err.code = 'DISTRIBUTED_DELETE_INCOMPLETE';
+            throw err;
+        }
+        for (const x of failedManifests) {
+            warnings.push(`${x.diskId}/${x.fileId}: manifest copy could not be deleted: ${errMessage(x.reason)}`);
+        }
+        if (warnings.length) console.warn('[vfs] deleteDistributed warnings:', warnings);
+
+        return {
+            ok: true,
+            deletedParts: partTargets.length,
+            deletedManifests: uniqManifests.length - failedManifests.length,
+            warnings
+        };
+    }
+
+    async _listAllChildren(disk, folderId, maxItems = 100000) {
+        const all = [];
+        let pageToken = null;
+        do {
+            const res = await this.listFiles(disk, folderId, { pageSize: 200, pageToken });
+            all.push(...((res && res.items) || []));
+            pageToken = res && res.nextPageToken ? res.nextPageToken : null;
+        } while (pageToken && all.length < maxItems);
+        return all;
     }
 
     async listAllFilesRecursive(disk, options = {}) {
@@ -908,6 +961,48 @@ async function streamToBuffer(stream, expectedBytes) {
         }
     }
     return Buffer.concat(chunks, total);
+}
+
+function errMessage(e) {
+    return e && e.message ? e.message : String(e);
+}
+
+// "Already gone" across providers: gaxios (Google) sets code/status 404, the OneDrive
+// provider puts the HTTP status into the message ("Graph delete failed: 404 ...").
+function isNotFoundError(e) {
+    if (!e) return false;
+    const status = e.code ?? e.status ?? (e.response && e.response.status);
+    if (Number(status) === 404) return true;
+    const msg = errMessage(e);
+    return /\b404\b/.test(msg) || /itemNotFound/i.test(msg) || /\bnot[ _-]?found\b/i.test(msg);
+}
+
+function uniqueTargets(targets) {
+    const seen = new Map();
+    for (const t of targets) {
+        const k = `${t.diskId}:${t.fileId}`;
+        if (!seen.has(k)) seen.set(k, t);
+    }
+    return [...seen.values()];
+}
+
+// Runs fn over items with at most `limit` calls in flight (avoids provider rate limits).
+// Resolves to an array aligned with items: null on success, the error on failure.
+async function mapWithConcurrency(items, limit, fn) {
+    const results = new Array(items.length).fill(null);
+    let next = 0;
+    const worker = async () => {
+        while (next < items.length) {
+            const i = next++;
+            try {
+                await fn(items[i]);
+            } catch (e) {
+                results[i] = e || new Error('Unknown error');
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+    return results;
 }
 
 // Returns manifest chunks ordered by idx after checking that they tile [0, size) exactly,
