@@ -906,7 +906,7 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
 
         const createChunkStream = (start, end) => fs.createReadStream(filePath, { start, end });
 
-        await vfs.uploadDistributed({
+        const res = await vfs.uploadDistributed({
             disks: allDisks,
             name,
             mimeType,
@@ -963,17 +963,20 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
         }
 
         // Return a virtual file record so renderer can surface it immediately.
-        const firstReplica = res.manifest.replicas[0];
+        // Prefer the manifest copy on the disk the user uploaded to: the record's id must
+        // be valid on that disk, and the renderer navigates to _manifestReplicas[0].diskId.
+        const targetReplica = res.manifest.replicas.find(r => r.diskId === disk) || res.manifest.replicas[0];
+        const orderedReplicas = [targetReplica, ...res.manifest.replicas.filter(r => r !== targetReplica)];
         const virtualFile = {
-            id: firstReplica.manifestFileId,
-            manifestFileId: firstReplica.manifestFileId,
+            id: targetReplica.manifestFileId,
+            manifestFileId: targetReplica.manifestFileId,
             name,
             displayName: name,
             type: 'file',
             isDistributed: true,
             mimeType: 'cloudly/distributed',
-            size: undefined,
-            _manifestReplicas: res.manifest.replicas
+            size,
+            _manifestReplicas: orderedReplicas
         };
 
         sendProgress({ jobId, label: `I18N:transfer.uploadedDistributed/${name}`, transferred: size, total: size, done: true });
