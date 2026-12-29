@@ -46,16 +46,6 @@ document.addEventListener('DOMContentLoaded', () => {
         document.documentElement.dataset.appJs = 'ok';
     } catch { /* ignore */ }
 
-    // Diagnostics: log any clicks captured in document
-    try {
-        document.addEventListener('click', (e) => {
-            const el = e.target;
-            const id = el && el.id ? `#${el.id}` : '';
-            const cls = el && el.className ? `.${String(el.className).split(' ').join('.')}` : '';
-            console.log('[ui] click', (el && el.tagName) ? el.tagName : 'node', id, cls);
-        }, { capture: true });
-    } catch { /* ignore */ }
-
     // apply i18n early
     if (window.i18n && typeof window.i18n.applyI18nToDom === 'function') {
         window.i18n.applyI18nToDom();

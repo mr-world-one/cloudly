@@ -502,7 +502,6 @@ ipc.handle('cancel-transfer', { jobId: f.hex(16) }, (_, { jobId }) => {
     return { ok: true };
 });
 
-ipc.handle('ping', null, () => "pong from backend");
 ipc.handle('list-disks', null, () => vfs.listDisks());
 
 ipc.handle('list-files', {

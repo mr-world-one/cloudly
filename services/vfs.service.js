@@ -1,4 +1,3 @@
-const { googleMock } = require('../providers/google.mock.js');
 const { GoogleProvider } = require('../providers/google.provider.js');
 const { OneDriveProvider } = require('../providers/onedrive.provider.js');
 const { Readable } = require('stream');
@@ -219,12 +218,6 @@ class VirtualFS {
                 return { items: res.items, nextPageToken: res.nextPageToken || null };
             }
             return { items: [], nextPageToken: null };
-        }
-
-        // fallback
-        const providerKey = disk.split('-')[0];
-        if (providerKey === 'google') {
-            return { items: googleMock.list(folderId), nextPageToken: null };
         }
 
         return { items: [], nextPageToken: null };

@@ -547,10 +547,6 @@ class GoogleProvider extends CloudProvider {
         }
     }
 
-    async upload(folderId, file) {
-        throw new Error('Not implemented');
-    }
-
     async status() {
         return {
             connected: this.tokenStore.exists(this.id, this.accountKey),

@@ -4,12 +4,8 @@ const { resolveOAuthValue, getOAuthConfig, devEnv } = require('../services/confi
 const { sendBuffer, uploadSizeMismatch } = require('../services/upload-request.js');
 const { DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
 
-// node-fetch v3 is ESM-only. In Electron/Node 18+ we can use global fetch.
-// Fallback to dynamic import for environments without global fetch.
-const fetchFn = (...args) => {
-    if (typeof fetch === 'function') return fetch(...args);
-    return import('node-fetch').then(m => m.default(...args));
-};
+// The global fetch of Electron's Node, looked up at each call.
+const fetchFn = (...args) => fetch(...args);
 
 function parseScopes(raw, fallback = []) {
     const s = (raw || '').toString().trim();
