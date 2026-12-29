@@ -129,8 +129,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function friendlyError(err) {
         const msg = (err && err.message) ? err.message : String(err);
+        // vfs names the disks that did not answer; the user sees the names given to them (CL-074)
+        const noRoom = /DISTRIBUTED_NO_ROOM:.*?(?:; not available: (.+))?$/.exec(msg);
+        if (noRoom) return t('notEnoughSpaceAnywhere') + unavailableNote(noRoom[1] ? noRoom[1].split(', ') : []);
         if (msg.includes('NOT_CONNECTED')) return t('providerNotConnected');
         return msg;
+    }
+
+    // A line naming the disks whose free space could not be read (CL-074).
+    function unavailableNote(diskIds) {
+        if (!Array.isArray(diskIds) || diskIds.length === 0) return '';
+        return '\n\n' + t('disksUnavailable', diskIds.map(id => state.diskNames[id] || id).join(', '));
     }
 
     function showOverlay({ title, subtitle, percent }) {
@@ -354,7 +363,8 @@ document.addEventListener('DOMContentLoaded', () => {
         anchorId: null,
         focusedId: null,
         history: [],
-        historyIndex: -1
+        historyIndex: -1,
+        diskNames: {} // disk id -> the name shown in the tree
     };
 
     function resetSelection() {
@@ -1272,6 +1282,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const a = aliases && d && d.id ? aliases[d.id] : null;
             return (a && String(a).trim()) ? String(a).trim() : d.name;
         };
+        state.diskNames = Object.fromEntries((disks || []).map(d => [d.id, displayNameForDisk(d)]));
 
         tree.innerHTML = '';
 
@@ -1582,9 +1593,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 // Determine which replication options are available
                 const canR1 = !!res.canR1;
                 const canR2 = !!res.canR2;
+                const note = unavailableNote(res.unavailable); // why an option may be missing (CL-074)
 
                 if (!canR1 && !canR2) {
-                    iAlert(t('notEnoughSpaceAnywhere'));
+                    iAlert(t('notEnoughSpaceAnywhere') + note);
                     setStatus(t('canceled'));
                     return;
                 }
@@ -1616,12 +1628,12 @@ document.addEventListener('DOMContentLoaded', () => {
                         return;
                     }
                 } else if (canR2) {
-                    const ok = iConfirm(t('notEnoughSpaceWithReplica'));
+                    const ok = iConfirm(t('notEnoughSpaceWithReplica') + note);
                     if (!ok) { setStatus(t('canceled')); return; }
                     chosenR = 2;
                 } else {
                     // Only R=1 is possible
-                    const ok = iConfirm(t('notEnoughSpaceNoReplica'));
+                    const ok = iConfirm(t('notEnoughSpaceNoReplica') + note);
                     if (!ok) { setStatus(t('canceled')); return; }
                     chosenR = 1;
                 }

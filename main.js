@@ -11,7 +11,7 @@ const { Transform } = require('stream');
 const sanitizeFilename = require('sanitize-filename');
 const mime = require('mime-types');
 
-const { VirtualFS } = require('./services/vfs.service.js');
+const { VirtualFS, roomFor } = require('./services/vfs.service.js');
 const { TokenStore } = require('./services/token-store.js');
 const { lockToPage } = require('./services/window-guard.js');
 const { startOAuthCallbackServer } = require('./services/oauth-callback-server.js');
@@ -951,29 +951,24 @@ function takeUploadPick(token, disk) {
     return { filePath: pick.filePath, refused: pick.refused };
 }
 
-// Free bytes on a disk. A plan without a limit has no number: Infinity. A quota that cannot be
-// read gives `unreadable`: Infinity where the upload itself will tell, 0 where we plan on
-// that disk (CL-021).
-async function freeSpace(disk, unreadable) {
+// Free bytes on a disk for a normal upload. Unknown (a plan without a limit, a quota that
+// cannot be read) counts as enough: the upload itself tells if it is not (CL-021).
+async function freeSpace(disk) {
     try {
         const q = await vfs.getDiskQuota(disk);
         return q && typeof q.remaining === 'number' ? q.remaining : Infinity;
     } catch {
-        return unreadable;
+        return Infinity;
     }
 }
 
-// Whether `copies` copies of a file fit on disks with these free bytes. The copies of a part
-// are on different disks, so a disk holds at most one copy of each byte: min(free, size).
-function roomFor(free, size, copies) {
-    return free.reduce((sum, bytes) => sum + Math.min(bytes, size), 0) >= copies * size;
-}
-
 // The answer that makes the page offer a distributed upload of a file that does not fit on
-// its disk: whether it fits across the disks without a replica (R=1) and with one (R=2).
-// refused: the cloud has just refused the file, so that disk counts as full.
+// its disk: whether it fits across the disks without a replica (R=1) and with one (R=2), and
+// which disks did not answer, so the page can say why (CL-074). refused: the cloud has just
+// refused the file, so that disk counts as full.
 async function distributedOffer(disk, filePath, name, size, refused) {
-    const free = await Promise.all(vfs.listDisks().map(d => (refused && d.id === disk ? 0 : freeSpace(d.id, 0))));
+    const space = await vfs.spaceForParts(vfs.listDisks().map(d => d.id), refused ? [disk] : []);
+    const free = space.map(s => s.remaining);
     return {
         ok: true,
         mode: 'distributed',
@@ -984,6 +979,7 @@ async function distributedOffer(disk, filePath, name, size, refused) {
         size,
         canR1: roomFor(free, size, 1),
         canR2: roomFor(free, size, 2),
+        unavailable: space.filter(s => s.error).map(s => s.diskId),
         jobId: null
     };
 }
@@ -1052,7 +1048,7 @@ ipc.handle('upload-file-dialog', {
         if (!forceDistributed) {
             // Unknown free space (a plan without a limit, a quota that cannot be read) counts as
             // enough: if the cloud is full after all, it refuses the upload (CL-021).
-            if (await freeSpace(disk, Infinity) < size) {
+            if (await freeSpace(disk) < size) {
                 finishJob(jobId);
                 return await distributedOffer(disk, filePath, name, size, false);
             }
@@ -1075,23 +1071,10 @@ ipc.handle('upload-file-dialog', {
         const label = `I18N:transfer.uploadingDistributed/${name}`;
         sendProgress({ jobId, label, transferred: 0, total: size, done: false });
 
-        // distributed upload across all disks
+        // Across all disks. A disk that has just refused this file is full, whatever its quota
+        // says (CL-021); whether the file fits is decided by vfs.uploadDistributed (CL-074).
         const allDisks = vfs.listDisks().map(d => d.id);
-        const minDisks = replicationFactor >= 2 ? 2 : 1;
-        if (allDisks.length < minDisks) {
-            throw new Error(`Need at least ${minDisks} disk(s) for distributed upload`);
-        }
-
-        // A disk that has just refused this file is full, whatever its quota says. Otherwise
-        // refused here only if the known free space is not enough: a quota that cannot be
-        // read is left to the upload, which reports the real cause.
         const fullDisks = pick && pick.refused ? [disk] : [];
-        const free = await Promise.all(allDisks.map(d => (fullDisks.includes(d) ? 0 : freeSpace(d, Infinity))));
-        if (!roomFor(free, size, replicationFactor)) {
-            throw new Error(replicationFactor >= 2
-                ? 'Not enough combined free space across disks for replicated upload'
-                : 'Not enough combined free space across disks for distributed upload');
-        }
 
         let uploadedBytesLogical = 0;
         const chunkSize = 32 * 1024 * 1024;

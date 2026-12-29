@@ -361,6 +361,22 @@ class VirtualFS {
         return await adapter.getQuota();
     }
 
+    // Free bytes on each disk for the parts of a distributed file. A plan without a limit has
+    // no number: room for any part. A disk whose quota cannot be read (not connected, an
+    // error) gets no part, and `error` says why (CL-074). fullDisks: their cloud has just
+    // refused this file for lack of space (CL-021). -> [{ diskId, remaining, error? }]
+    async spaceForParts(disks, fullDisks = []) {
+        return Promise.all(disks.map(async (diskId) => {
+            if (fullDisks.includes(diskId)) return { diskId, remaining: 0 };
+            try {
+                const q = await this.getDiskQuota(diskId);
+                return { diskId, remaining: q && typeof q.remaining === 'number' ? Math.max(0, q.remaining) : Number.MAX_SAFE_INTEGER };
+            } catch (e) {
+                return { diskId, remaining: 0, error: errMessage(e) };
+            }
+        }));
+    }
+
     // conflictBehavior: what to do when the folder already has an item with this name.
     // 'rename' (default) keeps both, 'fail' rejects with code NAME_CONFLICT, 'replace'
     // overwrites. Google Drive allows duplicate names, so there a new file never touches
@@ -412,13 +428,15 @@ class VirtualFS {
         const MAX_CHUNK = 32 * 1024 * 1024;
         const MIN_CHUNK = 256 * 1024; 
 
-        const quotaEntries = await Promise.all(
-            disks.map(async (d) => {
-                if (fullDisks.includes(d)) return { diskId: d, remaining: 0 };
-                const q = await this.getDiskQuota(d);
-                return { diskId: d, remaining: typeof q.remaining === 'number' ? q.remaining : Number.MAX_SAFE_INTEGER };
-            })
-        );
+        // Parts go only to disks whose free space could be read (CL-074). If those cannot hold
+        // R copies, nothing is uploaded, and the disks that did not answer are named.
+        const quotaEntries = await this.spaceForParts(disks, fullDisks);
+        if (!roomFor(quotaEntries.map(q => q.remaining), size, R)) {
+            const off = quotaEntries.filter(q => q.error);
+            if (off.length) console.warn('[vfs] disks not available for a distributed upload:', off.map(q => `${q.diskId}: ${q.error}`).join('; '));
+            throw Object.assign(new Error(`DISTRIBUTED_NO_ROOM: Not enough combined free space across disks for a ${R === 2 ? 'replicated' : 'distributed'} upload`
+                + (off.length ? `; not available: ${off.map(q => q.diskId).join(', ')}` : '')), { code: 'DISTRIBUTED_NO_ROOM' });
+        }
 
         const getQuota = (diskId) => quotaEntries.find(x => x.diskId === diskId);
 
@@ -635,8 +653,9 @@ class VirtualFS {
                     if (r && r.diskId) usedDiskIds.add(r.diskId);
                 }
             }
-            // A target disk without parts only shows the file. If it is full the file is whole
-            // without that copy: it is then shown on its other disks (CL-021).
+            // A target disk without parts only shows the file. If it is full (CL-021) or not
+            // connected (CL-074) the file is whole without that copy: it is then shown on its
+            // other disks.
             const optionalDisk = targetDiskId && disks.includes(targetDiskId) && !usedDiskIds.has(targetDiskId) ? targetDiskId : null;
             if (optionalDisk) usedDiskIds.add(optionalDisk);
 
@@ -653,7 +672,7 @@ class VirtualFS {
                         conflictBehavior: 'fail'
                     });
                 } catch (e) {
-                    if (d === optionalDisk && e && e.code === 'NOT_ENOUGH_SPACE') continue;
+                    if (d === optionalDisk && e && (e.code === 'NOT_ENOUGH_SPACE' || e.code === 'NOT_CONNECTED')) continue;
                     throw e;
                 }
                 createdFiles.push({ diskId: d, fileId: up.id });
@@ -1169,6 +1188,12 @@ function errMessage(e) {
     return e && e.message ? e.message : String(e);
 }
 
+// Whether `copies` copies of a file fit on disks with these free bytes. The copies of a part
+// are on different disks, so a disk holds at most one copy of each byte: min(free, size).
+function roomFor(free, size, copies) {
+    return free.reduce((sum, bytes) => sum + Math.min(bytes, size), 0) >= copies * size;
+}
+
 // "Already gone", decided by HTTP status only: gaxios (Google) sets status 404, the OneDrive
 // provider formats errors as "Graph <operation> failed: <status> <body>". Free-text matching
 // is deliberately avoided: e.g. "AADSTS700016: Application ... was not found" is an auth
@@ -1280,4 +1305,4 @@ function checkNewName(newName) {
     return name;
 }
 
-module.exports = { VirtualFS };
+module.exports = { VirtualFS, roomFor };
