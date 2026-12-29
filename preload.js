@@ -14,7 +14,7 @@ contextBridge.exposeInMainWorld('api', {
     downloadDistributedSaveAs: (disk, manifestFileId, suggestedName) => ipcRenderer.invoke('download-distributed-saveas', { disk, manifestFileId, suggestedName }),
     openDistributed: (disk, manifestFileId) => ipcRenderer.invoke('open-distributed', { disk, manifestFileId }),
 
-    uploadFileDialog: (disk, options = {}) => ipcRenderer.invoke('upload-file-dialog', { disk, options }),
+    uploadFileDialog: (disk, folderId, options = {}) => ipcRenderer.invoke('upload-file-dialog', { disk, folderId, options }),
 
     deleteItem: (disk, itemId) => ipcRenderer.invoke('delete-item', { disk, itemId }),
     deleteDistributed: (disk, manifestFileId) => ipcRenderer.invoke('delete-distributed', { disk, manifestFileId }),

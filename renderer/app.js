@@ -1578,7 +1578,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const btnUpload = document.getElementById('btn-upload');
 
-    async function doUploadToDisk(targetDiskId) {
+    // Uploads a file the user picks into folderId of the disk (CL-020).
+    async function doUploadToDisk(targetDiskId, folderId) {
         if (!targetDiskId || targetDiskId === ALL_DRIVES_ID) {
             iAlert(t('selectSpecificDrive'));
             return;
@@ -1586,7 +1587,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         try {
             setStatus(t('uploading'));
-            const res = await window.api.uploadFileDialog(targetDiskId);
+            const res = await window.api.uploadFileDialog(targetDiskId, folderId);
 
             if (res && res.ok && res.mode === 'distributed' && res.needsConfirm) {
                 hideOverlay(); // the cloud may have refused the file mid-upload (CL-021)
@@ -1639,7 +1640,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
 
                 setStatus(t('uploadingDistributed'));
-                const up2 = await window.api.uploadFileDialog(targetDiskId, {
+                const up2 = await window.api.uploadFileDialog(targetDiskId, res.folderId, {
                     forceDistributed: true,
                     uploadToken: res.uploadToken, // the file picked above (CL-014)
                     replicationFactor: chosenR
@@ -1678,7 +1679,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (btnUpload) {
         btnUpload.addEventListener('click', async () => {
             if (!state.diskId) { iAlert(t('selectDriveFirst')); return; }
-            await doUploadToDisk(state.diskId);
+            await doUploadToDisk(state.diskId, currentFolderId() || 'root');
         });
     }
 

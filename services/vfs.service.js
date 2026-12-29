@@ -411,8 +411,10 @@ class VirtualFS {
     }
 
     // fullDisks: disks whose cloud has just refused this file for lack of space; they get no
-    // part whatever their quota says (CL-021).
-    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, replicationFactor, fullDisks = [] }) {
+    // part whatever their quota says (CL-021). targetFolderId: the folder of targetDiskId the
+    // user uploaded into; its manifest copy goes there, everything else into the roots (CL-020).
+    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, targetFolderId = 'root', replicationFactor, fullDisks = [] }) {
+        assertItemId(targetFolderId, 'folder id');
 
         const R = (typeof replicationFactor === 'number' && replicationFactor >= 1) ? Math.min(replicationFactor, 2) : 2;
 
@@ -639,6 +641,8 @@ class VirtualFS {
                 size,
                 chunkSize: MAX_CHUNK,
                 replicationFactor: R,
+                // where the copy outside the roots is, so rename and delete find it (CL-020)
+                ...(targetFolderId !== 'root' && disks.includes(targetDiskId) ? { homeFolder: { diskId: targetDiskId, folderId: targetFolderId } } : {}),
                 chunks
             };
 
@@ -664,7 +668,7 @@ class VirtualFS {
                 let up;
                 try {
                     up = await this.uploadStream(d, {
-                        folderId: 'root',
+                        folderId: d === targetDiskId ? targetFolderId : 'root',
                         name: manifestName,
                         mimeType: 'application/json',
                         size: manifestBody.length,
@@ -705,21 +709,28 @@ class VirtualFS {
         return json;
     }
 
-    // The other copies of a distributed file's manifest, in the root of every disk: manifests
-    // with the same objectId whose name carries the file's tag (any name: a rename may have
-    // reached only some copies) or, in the scheme from before CL-005, the same name.
+    // The other copies of a distributed file's manifest, in the root of every disk and in the
+    // folder it was uploaded into (homeFolder, CL-020): manifests with the same objectId whose
+    // name carries the file's tag (any name: a rename may have reached only some copies) or,
+    // in the scheme from before CL-005, the same name.
     // -> { copies: [{ diskId, fileId, name }], warnings }
     async _manifestCopies(disk, manifestFileId, manifest) {
         const tag = names.objectTag(manifest.objectId);
         const legacyNames = new Set([manifest.filename, manifest.displayName].filter(Boolean).map(names.legacyManifestName));
         const copies = [];
         const warnings = [];
-        for (const d of this.listDisks().map(x => x.id)) {
+        const disks = this.listDisks().map(x => x.id);
+        const places = disks.map(d => ({ diskId: d, folderId: 'root' }));
+        const home = manifest.homeFolder; // from the cloud: used only if its disk is added here
+        if (home && disks.includes(home.diskId) && typeof home.folderId === 'string' && home.folderId !== 'root') {
+            places.push({ diskId: home.diskId, folderId: home.folderId });
+        }
+        for (const { diskId: d, folderId } of places) {
             let items;
             try {
-                items = await this._listAllChildren(d, 'root');
+                items = await this._listAllChildren(d, folderId);
             } catch (e) {
-                warnings.push(`${d}: could not list root to find manifest copies: ${errMessage(e)}`);
+                warnings.push(`${d}/${folderId}: could not list it to find manifest copies: ${errMessage(e)}`);
                 continue;
             }
             for (const it of items) {

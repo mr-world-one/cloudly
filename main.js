@@ -928,24 +928,25 @@ ipc.handle('disconnect', { providerId: f.diskId }, async (_, { providerId }) => 
 
 // A file picked in the upload dialog that waits for the user to confirm a distributed
 // upload: the page gets a token for it, never its path, and the second step names the file
-// by that token (CL-014). token -> { filePath, disk, refused, expiresAt }; each token works
-// once. refused: the cloud of `disk` has just refused this file for lack of space (CL-021).
+// by that token (CL-014). token -> { filePath, disk, folderId, refused, expiresAt }; each
+// token works once, for the same disk and folder. refused: the cloud of `disk` has just
+// refused this file for lack of space (CL-021).
 const UPLOAD_PICK_TTL_MS = 30 * 60 * 1000;
 const uploadPicks = new Map();
 
-function rememberUploadPick(filePath, disk, refused) {
+function rememberUploadPick(filePath, disk, folderId, refused) {
     const now = Date.now();
     for (const [t, p] of uploadPicks) if (p.expiresAt <= now) uploadPicks.delete(t);
     const token = crypto.randomBytes(16).toString('hex');
-    uploadPicks.set(token, { filePath, disk, refused: !!refused, expiresAt: now + UPLOAD_PICK_TTL_MS });
+    uploadPicks.set(token, { filePath, disk, folderId, refused: !!refused, expiresAt: now + UPLOAD_PICK_TTL_MS });
     return token;
 }
 
 // -> { filePath, refused }
-function takeUploadPick(token, disk) {
+function takeUploadPick(token, disk, folderId) {
     const pick = uploadPicks.get(token);
     uploadPicks.delete(token);
-    if (!pick || pick.expiresAt <= Date.now() || pick.disk !== disk) {
+    if (!pick || pick.expiresAt <= Date.now() || pick.disk !== disk || pick.folderId !== folderId) {
         throw Object.assign(new Error('UPLOAD_PICK_GONE: pick the file again'), { code: 'UPLOAD_PICK_GONE' });
     }
     return { filePath: pick.filePath, refused: pick.refused };
@@ -964,9 +965,9 @@ async function freeSpace(disk) {
 
 // The answer that makes the page offer a distributed upload of a file that does not fit on
 // its disk: whether it fits across the disks without a replica (R=1) and with one (R=2), and
-// which disks did not answer, so the page can say why (CL-074). refused: the cloud has just
-// refused the file, so that disk counts as full.
-async function distributedOffer(disk, filePath, name, size, refused) {
+// which disks did not answer, so the page can say why (CL-074). folderId: where the file
+// goes (CL-020). refused: the cloud has just refused the file, so that disk counts as full.
+async function distributedOffer(disk, folderId, filePath, name, size, refused) {
     const space = await vfs.spaceForParts(vfs.listDisks().map(d => d.id), refused ? [disk] : []);
     const free = space.map(s => s.remaining);
     return {
@@ -974,7 +975,8 @@ async function distributedOffer(disk, filePath, name, size, refused) {
         mode: 'distributed',
         needsConfirm: true,
         reason: 'NOT_ENOUGH_SPACE',
-        uploadToken: rememberUploadPick(filePath, disk, refused),
+        uploadToken: rememberUploadPick(filePath, disk, folderId, refused),
+        folderId,
         name,
         size,
         canR1: roomFor(free, size, 1),
@@ -1008,19 +1010,21 @@ function rememberUploadDir(filePath) {
     }
 }
 
+// Uploads into folderId of the disk: the folder the user is in (CL-020).
 ipc.handle('upload-file-dialog', {
     disk: f.diskId,
+    folderId: f.optional(f.itemId, 'root'),
     options: f.optional(f.object({
         forceDistributed: f.optional(f.bool),
         replicationFactor: f.optional(f.oneOf([1, 2])),
         uploadToken: f.optional(f.hex(32))
     }), {})
-}, async (_, { disk, options = {} }) => {
+}, async (_, { disk, folderId, options = {} }) => {
     const jobId = newJob();
 
     try {
         const forceDistributed = !!options.forceDistributed;
-        const pick = options.uploadToken ? takeUploadPick(options.uploadToken, disk) : null;
+        const pick = options.uploadToken ? takeUploadPick(options.uploadToken, disk, folderId) : null;
         let filePath = pick ? pick.filePath : null;
 
         if (!filePath) {
@@ -1050,12 +1054,12 @@ ipc.handle('upload-file-dialog', {
             // enough: if the cloud is full after all, it refuses the upload (CL-021).
             if (await freeSpace(disk) < size) {
                 finishJob(jobId);
-                return await distributedOffer(disk, filePath, name, size, false);
+                return await distributedOffer(disk, folderId, filePath, name, size, false);
             }
             const label = `I18N:transfer.uploading/${name}`;
             sendProgress({ jobId, label, transferred: 0, total: size, done: false });
             try {
-                const up = await uploadLocalStream(disk, { filePath, folderId: 'root', name, mimeType, size, jobId, label });
+                const up = await uploadLocalStream(disk, { filePath, folderId, name, mimeType, size, jobId, label });
                 sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
                 finishJob(jobId);
                 return { ok: true, mode: 'single', file: up, jobId };
@@ -1063,7 +1067,7 @@ ipc.handle('upload-file-dialog', {
                 if (!e || e.code !== 'NOT_ENOUGH_SPACE') throw e;
                 sendProgress({ jobId, label, transferred: 0, total: size, done: true });
                 finishJob(jobId);
-                return await distributedOffer(disk, filePath, name, size, true);
+                return await distributedOffer(disk, folderId, filePath, name, size, true);
             }
         }
 
@@ -1088,6 +1092,7 @@ ipc.handle('upload-file-dialog', {
             mimeType,
             size,
             targetDiskId: disk,
+            targetFolderId: folderId,
             fullDisks,
             replicationFactor,
             createChunkStream: (start, end) => {
