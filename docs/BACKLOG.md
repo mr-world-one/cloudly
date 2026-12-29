@@ -21,7 +21,6 @@ _(порожньо)_
 
 ### P1
 - [ ] **CL-059** · test — Ручна перевірка фіксів на справжніх акаунтах Google і OneDrive (чекліст)
-- [ ] **CL-071** · security — У зібраному застосунку ввімкнені fuses Electron за замовчуванням: `Cloudly.exe` з `ELECTRON_RUN_AS_NODE=1` працює як звичайний Node
 - [ ] **CL-069** · security — `npm audit`: 35 вразливостей у залежностях, з них у production 13 (1 critical `cross-spawn`, 3 high)
 - [ ] **CL-027** · bug — Якщо OAuth-сервер не стартував, вікна немає; запасний порт ламає redirect URI
 - [ ] **CL-030** · debt — Немає тестів, лінтера і CI
@@ -117,6 +116,7 @@ _(порожньо)_
 - [x] **CL-022** · bug — Виділення діапазону через Shift не працює · 2026-12-29 · _хеш_
 - [x] **CL-035** · perf — Google оновлює токен перед кожним запитом (оновлений токен не зберігається) · 2026-12-29 · _хеш_
 - [x] **CL-036** · debt — Немає retry/backoff; збій оновлення токена OneDrive не скидає підключення · 2026-12-29 · _хеш_
+- [x] **CL-071** · security — У зібраному застосунку ввімкнені fuses Electron за замовчуванням: `Cloudly.exe` з `ELECTRON_RUN_AS_NODE=1` працює як звичайний Node · 2026-12-29 · _хеш_
 
 ---
 
@@ -892,6 +892,7 @@ README, LICENSE (у `package.json` вказано ISC, автор порожні
 **security · P2** · `package.json` (`build`), `scripts/after-pack.js`
 Після CL-013 зібраний `Cloudly.exe` з `ELECTRON_RUN_AS_NODE=1` виконує будь-який JS як Node (перевірено: `-p process.versions` → `45.8.2 node 24.24.0`). Будь-яка програма чи скрипт від імені користувача може запустити підписаний `Cloudly.exe` як інтерпретатор: обхід списків дозволених програм і чужий код під нашим підписом. Те саме з `--inspect` (`EnableNodeCliInspectArguments`) і `NODE_OPTIONS`.
 **Як виправити:** у `afterPack` через `@electron/fuses` вимкнути `RunAsNode`, `EnableNodeOptionsEnvironmentVariable`, `EnableNodeCliInspectArguments`. Увімкнути `EnableEmbeddedAsarIntegrityValidation` і `OnlyLoadAppFromAsar`. (`EnableCookieEncryption` — за бажанням: cookies ми не використовуємо.) Перевірка: зібраний exe з `ELECTRON_RUN_AS_NODE=1` і з `--inspect` не виконує код, а застосунок запускається як звичайно (smoke-тест на зібраному exe).
+**Зроблено:** fuses вмикає сам electron-builder (`build.electronFuses` у `package.json`, перед підписом): `RunAsNode`, `EnableNodeOptionsEnvironmentVariable`, `EnableNodeCliInspectArguments` вимкнені; `EnableEmbeddedAsarIntegrityValidation`, `OnlyLoadAppFromAsar`, `EnableCookieEncryption` увімкнені. Перевірено на зібраному exe (`test-cl071-build`): застосунок стартує, `ELECTRON_RUN_AS_NODE=1 -e`, `NODE_OPTIONS=--require` і `--inspect` код не виконують, змінений `app.asar` не запускається.
 
 ### CL-072 — Явна залежність для secret-guard
 **debt · P3** · `scripts/secret-guard.js`, `package.json`
