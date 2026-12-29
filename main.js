@@ -580,11 +580,10 @@ ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (
     let dl = null;
 
     try {
-        dl = await openDownload(disk, fileId, jobId, 'save as');
-        dl.watchdog.disarm(); // nothing is read while the Save dialog is open
-        const streamRes = { ...dl.meta, stream: dl.stream };
-
-        const defaultPath = path.join(app.getPath('downloads'), safeFilename(streamRes.name));
+        // The dialog gets the name from the metadata; the download opens only once a path is
+        // chosen, so no connection waits while the dialog is open (CL-057).
+        const info = await vfs.downloadInfo(disk, fileId);
+        const defaultPath = path.join(app.getPath('downloads'), safeFilename(info.name));
 
         const res = await dialog.showSaveDialog(win, {
             title: uiText('saveFileTitle'),
@@ -603,12 +602,13 @@ ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (
         await checkReplaceable(outPath);
         partPath = partialPathFor(outPath);
 
+        dl = await openDownload(disk, fileId, jobId, 'save as');
+        const streamRes = { ...dl.meta, stream: dl.stream };
         sendProgress({ jobId, label: `I18N:transfer.downloading/${streamRes.name}`, transferred: 0, total: streamRes.size, done: false });
 
         const out = fs.createWriteStream(partPath, { flags: 'wx' });
         const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${streamRes.name}`, totalBytes: streamRes.size });
 
-        dl.watchdog.arm();
         await pipeline(streamRes.stream, dl.watchdog.activityTap(), prog, out);
         await replaceWith(partPath, outPath);
         partPath = null;
@@ -630,7 +630,7 @@ ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (
         finishJob(jobId);
         throw e;
     } finally {
-        closeDownload(dl); // also when the dialog was canceled: releases the open request
+        closeDownload(dl);
     }
 });
 

@@ -349,39 +349,46 @@ class GoogleProvider extends CloudProvider {
         }
     }
 
+    // Name, type and size of what downloadStream gives, without the content: a Google Docs
+    // file is exported, under its name with the extension of the export (CL-057).
+    async downloadInfo(fileId, { signal } = {}) {
+        this._ensureConfigured();
+        this._ensureConnected();
+        try {
+            return await this._downloadInfo(this._drive(), fileId, signal);
+        } catch (err) {
+            this._handleAuthError(err);
+        }
+    }
+
+    async _downloadInfo(drive, fileId, signal) {
+        const meta = await drive.files.get({ fileId, fields: 'id,name,mimeType,size' }, this._meta({ signal }));
+        const name = meta.data.name || 'download';
+        const mimeType = meta.data.mimeType || 'application/octet-stream';
+        if (mimeType.startsWith('application/vnd.google-apps')) {
+            const exp = pickExport(mimeType) || { mimeType: 'application/pdf', ext: '.pdf' };
+            return { name: ensureExt(name, exp.ext), mimeType: exp.mimeType, size: undefined, exportFrom: mimeType };
+        }
+        return { name, mimeType, size: meta.data.size ? Number(meta.data.size) : undefined };
+    }
+
     async downloadStream(fileId, { signal } = {}) {
         this._ensureConfigured();
         this._ensureConnected();
 
         try {
             const drive = this._drive();
-
-            // Get metadata
-            const meta = await drive.files.get({
-                fileId,
-                fields: 'id,name,mimeType,size'
-            }, this._meta({ signal }));
-
-            const originalName = meta.data.name || 'download';
-            const originalMime = meta.data.mimeType || 'application/octet-stream';
-            const size = meta.data.size ? Number(meta.data.size) : undefined;
+            const info = await this._downloadInfo(drive, fileId, signal);
 
             // For Google Docs types, stream export.
-            if (originalMime && originalMime.startsWith('application/vnd.google-apps')) {
-                const exp = pickExport(originalMime) || { mimeType: 'application/pdf', ext: '.pdf' };
-
+            if (info.exportFrom) {
                 try {
                     const exportRes = await drive.files.export(
-                        { fileId, mimeType: exp.mimeType },
+                        { fileId, mimeType: info.mimeType },
                         { responseType: 'stream', signal }
                     );
 
-                    return {
-                        name: ensureExt(originalName, exp.ext),
-                        mimeType: exp.mimeType,
-                        size: undefined,
-                        stream: exportRes.data
-                    };
+                    return { name: info.name, mimeType: info.mimeType, size: undefined, stream: exportRes.data };
                 } catch (e) {
                     const msg = e && e.message ? String(e.message) : '';
                     const isBadRequest = msg.includes('The requested conversion is not supported') || (e && e.code === 400);
@@ -400,7 +407,7 @@ class GoogleProvider extends CloudProvider {
                 { responseType: 'stream', signal }
             );
 
-            return { name: originalName, mimeType: originalMime, size, stream: res.data };
+            return { name: info.name, mimeType: info.mimeType, size: info.size, stream: res.data };
         } catch (err) {
             this._handleAuthError(err);
         }

@@ -428,7 +428,8 @@ class OneDriveProvider extends CloudProvider {
         return { name, mimeType, base64 };
     }
 
-    async downloadStream(fileId, { signal } = {}) {
+    // Name, type and size of what downloadStream gives, without the content (CL-057).
+    async downloadInfo(fileId, { signal } = {}) {
         this._ensureConfigured();
 
         const metaUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}?$select=id,name,file,size`;
@@ -438,9 +439,15 @@ class OneDriveProvider extends CloudProvider {
             throw new Error(`Graph metadata failed: ${metaResp.status} ${text}`);
         }
         const meta = await metaResp.json();
-        const name = meta.name || 'download.bin';
-        const mimeType = meta.file && meta.file.mimeType ? meta.file.mimeType : 'application/octet-stream';
-        const size = typeof meta.size === 'number' ? meta.size : undefined;
+        return {
+            name: meta.name || 'download.bin',
+            mimeType: meta.file && meta.file.mimeType ? meta.file.mimeType : 'application/octet-stream',
+            size: typeof meta.size === 'number' ? meta.size : undefined
+        };
+    }
+
+    async downloadStream(fileId, { signal } = {}) {
+        const { name, mimeType, size } = await this.downloadInfo(fileId, { signal });
 
         const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}/content`;
         const accessToken = await this._getAccessToken();

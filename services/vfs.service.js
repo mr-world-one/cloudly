@@ -310,6 +310,19 @@ class VirtualFS {
         return await adapter.download(fileId);
     }
 
+    // { name, mimeType, size } of what downloadStream gives for the file, without its content.
+    async downloadInfo(disk, fileId, { signal } = {}) {
+        if (!disk) throw new Error('Missing disk');
+        assertItemId(fileId, 'file id');
+        const adapter = this.adapters[disk];
+        if (adapter && typeof adapter.downloadInfo === 'function') return await adapter.downloadInfo(fileId, { signal });
+        // An adapter without it: open the download and close it at once.
+        const res = await this.downloadStream(disk, fileId, { signal });
+        if (res && res.stream && typeof res.stream.destroy === 'function') res.stream.destroy();
+        else if (res && res.stream && typeof res.stream.cancel === 'function') res.stream.cancel().catch(() => {});
+        return { name: res.name, mimeType: res.mimeType, size: res.size };
+    }
+
     async downloadStream(disk, fileId, { signal } = {}) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(fileId, 'file id');
