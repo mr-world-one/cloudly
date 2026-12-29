@@ -96,15 +96,32 @@ function closeDownload(dl) {
     if (dl.stream && !dl.stream.destroyed) dl.stream.destroy();
 }
 
+// Passes a read of the local file through, and fails it at its end when the file changed since
+// `before` (its fs.Stats): size or time of the last change. A file rewritten in place while it
+// was read would otherwise be stored as a mix of its old and new content (CL-089). The check
+// comes before the end of the stream, so the cloud makes no file of it.
+function unchangedSince(filePath, before) {
+    return new Transform({
+        transform(chunk, _enc, cb) { cb(null, chunk); },
+        flush(cb) {
+            fs.stat(filePath, (err, now) => {
+                if (err) return cb(err);
+                if (now.size === before.size && now.mtimeMs === before.mtimeMs) return cb();
+                cb(Object.assign(new Error('UPLOAD_FILE_CHANGED: the local file changed while it was read'), { code: 'UPLOAD_FILE_CHANGED' }));
+            });
+        }
+    });
+}
+
 // Uploads a local file stream. Cancel or a local read error must abort the HTTP request
 // itself: googleapis forwards the body with .pipe(), so a failed body alone leaves the
-// request (and this handler) waiting forever.
-async function uploadLocalStream(disk, { filePath, folderId, name, mimeType, size, jobId, label }) {
+// request (and this handler) waiting forever. stat: the file as it was chosen (CL-089).
+async function uploadLocalStream(disk, { filePath, stat, folderId, name, mimeType, size, jobId, label }) {
     const source = fs.createReadStream(filePath);
     const prog = createProgressStream({ jobId, label, totalBytes: size });
     const watchdog = createTransferWatchdog({ isCanceled: () => isJobCanceled(jobId) });
     // A premature close means the provider stopped reading on its own; it reports its own error.
-    const body = watchdog.attach(chainStreams(source, prog, (err) => {
+    const body = watchdog.attach(chainStreams(source, unchangedSince(filePath, stat), prog, (err) => {
         if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') watchdog.abort(err);
     }));
     try {
@@ -1168,7 +1185,7 @@ ipc.handle('upload-file-dialog', {
             const label = `I18N:transfer.uploading/${name}`;
             sendProgress({ jobId, label, transferred: 0, total: size, done: false });
             try {
-                const up = await uploadLocalStream(disk, { filePath, folderId, name, mimeType, size, jobId, label });
+                const up = await uploadLocalStream(disk, { filePath, stat, folderId, name, mimeType, size, jobId, label });
                 sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
                 finishJob(jobId);
                 return { ok: true, mode: 'single', file: up, jobId };
@@ -1250,7 +1267,8 @@ ipc.handle('upload-file-dialog', {
                     }
                 });
 
-                const s = chainStreams(createChunkStream(start, end), prog);
+                // Every part checks that the file is still as it was chosen (CL-089).
+                const s = chainStreams(createChunkStream(start, end), unchangedSince(filePath, stat), prog);
                 s._cloudlySha256Stream = prog;
                 return s;
             }
@@ -1531,7 +1549,7 @@ async function uploadDroppedEntry(batch, folderId, localPath, shownParent) {
     }
     try {
         await uploadLocalStream(batch.disk, {
-            filePath: localPath, folderId, name, mimeType: mime.lookup(name) || 'application/octet-stream',
+            filePath: localPath, stat, folderId, name, mimeType: mime.lookup(name) || 'application/octet-stream',
             size, jobId: batch.jobId, label: `I18N:transfer.uploading/${shown}`
         });
         batch.uploaded++;
