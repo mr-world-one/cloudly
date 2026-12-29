@@ -1258,10 +1258,17 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!state.diskId || state.diskId === ALL_DRIVES_ID) await loadFolder();
     }
 
+    // Redraws the disk tree. Everything is asked first, the tree is built after the last await
+    // and only by the newest call: two redraws at once (a disconnect and its auth-updated, two
+    // quick clicks on Add) duplicated the disks, and one that answers late must not win (CL-023).
+    let drivesGeneration = 0;
     async function loadDrives() {
+        const generation = ++drivesGeneration;
         const disks = await window.api.listDisks();
         const aliasRes = (window.api && typeof window.api.getDiskAliases === 'function') ? await window.api.getDiskAliases() : null;
         const aliases = aliasRes && aliasRes.aliases ? aliasRes.aliases : {};
+        const stats = await Promise.all(disks.map(d => window.api.providerStatus(d.id).catch(() => ({ connected: false }))));
+        if (generation !== drivesGeneration) return;
 
         const displayNameForDisk = (d) => {
             const a = aliases && d && d.id ? aliases[d.id] : null;
@@ -1302,7 +1309,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         tree.appendChild(allNode);
 
-        for (const disk of disks) {
+        for (const [i, disk] of disks.entries()) {
             const node = document.createElement('div');
             node.className = 'node disk';
 
@@ -1317,7 +1324,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 try { return await window.api.providerStatus(disk.id); } catch { return { connected: false }; }
             };
 
-            const stat = await getStatus();
+            const stat = stats[i];
 
             const badge = document.createElement('span');
             badge.className = 'status-badge ' + (stat && stat.connected ? 'ok' : 'warn');
@@ -1516,10 +1523,19 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    // A disk was signed in or disconnected: its badge, button and free space change. Once it is
+    // connected, the folder shown is read again if it is on that disk or in All drives (CL-023).
     window.api.onAuthUpdated(async ({ providerId }) => {
-        setStatus(`${t('authCompleted')}: ${providerId}...`);
-        await refreshProvidersUI();
-        setStatus(t('ready'));
+        try {
+            await loadDrives();
+            const st = await window.api.providerStatus(providerId);
+            if (!st || !st.connected) return; // a disconnect: the button that made it reports it
+            const shown = state.diskId === ALL_DRIVES_ID ? (state.allCtx.activeDiskId || ALL_DRIVES_ID) : state.diskId;
+            if (shown === providerId || shown === ALL_DRIVES_ID) await loadFolder();
+            setStatus(`${t('authCompleted')}: ${state.diskNames[providerId] || providerId}`);
+        } catch (e) {
+            console.error(e);
+        }
     });
 
     let searchTimer = null;
