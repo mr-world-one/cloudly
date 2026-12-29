@@ -5,21 +5,28 @@ const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
 const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
 const { Readable } = require('stream');
 const { createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
-const { transferStalled, SLICE_BYTES, CANCEL_GRACE_MS } = require('../services/upload-request.js');
+const { transferStalled, uploadSizeMismatch, SLICE_BYTES, CANCEL_GRACE_MS } = require('../services/upload-request.js');
 
 // The upload body in slices, each taken only when the request asks for the next: their pace
 // follows the socket even for a source that comes as one big chunk (a distributed part is one
 // 32 MiB Buffer), so the watchdog sees a connection that stops taking data (CL-060). A local
 // read error becomes the error of the upload. onEnd: the last slice has been taken.
-async function* watchedSlices(stream, watchdog, onEnd) {
+// size: a source that gives more or fewer bytes (the local file changed while it was read)
+// fails the upload with UPLOAD_SIZE_MISMATCH before the body ends, so Drive makes no file; it
+// would otherwise store whatever came, and a distributed part too short to restore (CL-082).
+async function* watchedSlices(stream, watchdog, size, onEnd) {
+    let got = 0;
     try {
         for await (const chunk of stream) {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            got += buf.length;
+            if (got > size) throw uploadSizeMismatch(got, size);
             for (let i = 0; i < buf.length; i += SLICE_BYTES) {
                 watchdog.touch();
                 yield buf.subarray(i, i + SLICE_BYTES);
             }
         }
+        if (got !== size) throw uploadSizeMismatch(got, size);
     } catch (e) {
         watchdog.abort(e);
         throw e;
@@ -361,8 +368,11 @@ class GoogleProvider extends CloudProvider {
     // TRANSFER_STALLED. Cancel aborts it at once while the body is going out; after that the
     // file may be made already and only the answer tells, so it is awaited a little longer, as
     // sendBuffer does.
-    async uploadStream({ folderId = 'root', name, mimeType, stream, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS }) {
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS }) {
         this._ensureConfigured();
+        if (!Number.isSafeInteger(size) || size < 0) {
+            throw new Error('Google uploadStream requires the size in bytes');
+        }
         this._ensureConnected();
         if (signal && signal.aborted) throw signal.reason;
 
@@ -375,7 +385,7 @@ class GoogleProvider extends CloudProvider {
             else cancelTimer = setTimeout(() => watchdog.abort(signal.reason), CANCEL_GRACE_MS);
         };
         if (signal) signal.addEventListener('abort', onCancel, { once: true });
-        const body = watchdog.attach(Readable.from(watchedSlices(stream, watchdog, () => {
+        const body = watchdog.attach(Readable.from(watchedSlices(stream, watchdog, size, () => {
             bodyOut = true;
             if (!(stallTimeoutMs > 0)) return;
             watchdog.disarm();

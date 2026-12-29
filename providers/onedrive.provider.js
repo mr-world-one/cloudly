@@ -1,7 +1,7 @@
 const { CloudProvider } = require('./cloud-provider.js');
 const crypto = require('crypto');
 const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
-const { sendBuffer } = require('../services/upload-request.js');
+const { sendBuffer, uploadSizeMismatch } = require('../services/upload-request.js');
 const { DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
 
 // node-fetch v3 is ESM-only. In Electron/Node 18+ we can use global fetch.
@@ -110,12 +110,6 @@ function takeBytes(queue, n) {
         }
     }
     return parts.length === 1 ? parts[0] : Buffer.concat(parts, n);
-}
-
-function uploadSizeMismatch(got, expected) {
-    const err = new Error(`UPLOAD_SIZE_MISMATCH: the stream gave ${got} bytes, expected ${expected}`);
-    err.code = 'UPLOAD_SIZE_MISMATCH';
-    return err;
 }
 
 async function graphUploadError(op, resp) {

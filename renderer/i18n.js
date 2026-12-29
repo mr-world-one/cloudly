@@ -133,6 +133,7 @@
             // Errors
             providerNotConnected: 'Provider is not connected',
             connectionLost: 'The connection to the cloud was lost: no data moved for too long. Check the internet connection and try again.',
+            fileChangedDuringUpload: 'The file changed while it was being uploaded, so it was not saved. Upload it again once it is no longer changing.',
 
             // item types
             type_file: 'File',
@@ -292,6 +293,7 @@
             // Errors
             providerNotConnected: 'Провайдер не підключено',
             connectionLost: 'Зв’язок із хмарою втрачено: дані надто довго не передавалися. Перевірте інтернет і спробуйте ще раз.',
+            fileChangedDuringUpload: 'Файл змінився під час завантаження, тому його не збережено. Завантажте його ще раз, коли він більше не змінюватиметься.',
 
             // item types
             type_file: 'Файл',

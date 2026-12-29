@@ -136,6 +136,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (msg.includes('NOT_CONNECTED')) return t('providerNotConnected');
         // a dead connection (CL-060); a missing part names its own cause
         if (msg.includes('TRANSFER_STALLED') && !msg.includes('CHUNK_MISSING')) return t('connectionLost');
+        // the local file changed while it was being uploaded (CL-082)
+        if (msg.includes('UPLOAD_SIZE_MISMATCH')) return t('fileChangedDuringUpload');
         return msg;
     }
 

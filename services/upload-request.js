@@ -24,6 +24,14 @@ function transferStalled(what, ms) {
     return err;
 }
 
+// The body of an upload gave other than its declared size: the local file changed while it was
+// read (CL-082). Every provider refuses such an upload before the cloud makes the file.
+function uploadSizeMismatch(got, expected) {
+    const err = new Error(`UPLOAD_SIZE_MISMATCH: the stream gave ${got} bytes, expected ${expected}`);
+    err.code = 'UPLOAD_SIZE_MISMATCH';
+    return err;
+}
+
 async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = null, makes = false, signal, stallTimeoutMs, answerTimeoutMs }) {
     if (signal && signal.aborted) throw signal.reason;
     const bytes = body === null || body === undefined ? null : (Buffer.isBuffer(body) ? body : Buffer.from(String(body)));
@@ -87,4 +95,4 @@ async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = n
     }
 }
 
-module.exports = { sendBuffer, transferStalled, SLICE_BYTES, CANCEL_GRACE_MS };
+module.exports = { sendBuffer, transferStalled, uploadSizeMismatch, SLICE_BYTES, CANCEL_GRACE_MS };

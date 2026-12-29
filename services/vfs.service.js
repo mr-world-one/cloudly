@@ -9,6 +9,7 @@ const { toNodeReadable, createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = req
 const names = require('./cloudly-names.js');
 const { DiskStore, parseDiskId } = require('./disk-store.js');
 const { assertItemId } = require('./ids.js');
+const { uploadSizeMismatch } = require('./upload-request.js');
 
 class VirtualFS {
     // diskStorePath: where the disk list is kept between launches (CL-006); without it the
@@ -1204,6 +1205,9 @@ class VirtualFS {
     }
 }
 
+// Exactly `expectedBytes`, or UPLOAD_SIZE_MISMATCH: a part read short (the local file got shorter
+// while it was uploaded) would otherwise be stored short, and the file could not be restored
+// although it was reported uploaded (CL-082).
 async function streamToBuffer(stream, expectedBytes) {
     const chunks = [];
     let total = 0;
@@ -1211,10 +1215,9 @@ async function streamToBuffer(stream, expectedBytes) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         chunks.push(buf);
         total += buf.length;
-        if (typeof expectedBytes === 'number' && total > expectedBytes) {
-            throw new Error('CHUNK_TOO_LARGE');
-        }
+        if (total > expectedBytes) throw uploadSizeMismatch(total, expectedBytes);
     }
+    if (total !== expectedBytes) throw uploadSizeMismatch(total, expectedBytes);
     return Buffer.concat(chunks, total);
 }
 
