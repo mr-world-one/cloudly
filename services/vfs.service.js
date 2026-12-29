@@ -597,9 +597,10 @@ class VirtualFS {
                     });
                     return { diskId: disk, up };
                 } catch (e) {
-                    // Not after Cancel, and not once the account behind the disk changed: the
-                    // upload must not go on with another account.
-                    if ((signal && signal.aborted) || (e && e.code === 'AUTH_CHANGED') || attempt >= this.partRetryDelaysMs.length) throw e;
+                    // Not after Cancel, not once the account behind the disk changed (the upload
+                    // must not go on with another account), and not when the cloud refused the
+                    // request itself: it would refuse it again (CL-090).
+                    if ((signal && signal.aborted) || (e && (e.code === 'AUTH_CHANGED' || e.permanent)) || attempt >= this.partRetryDelaysMs.length) throw e;
                     retried = true;
                     const next = nextDisk(e, disk, ++failsHere);
                     if (!next) throw e;

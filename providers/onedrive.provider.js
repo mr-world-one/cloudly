@@ -116,6 +116,10 @@ async function graphUploadError(op, resp) {
     if (resp.status === 409 && /nameAlreadyExists/i.test(text)) err.code = 'NAME_CONFLICT';
     // Graph: 507 Insufficient Storage, error code quotaLimitReached (CL-021)
     if (resp.status === 507 || /quotaLimitReached|insufficientStorage/i.test(text)) err.code = 'NOT_ENOUGH_SPACE';
+    // The request itself was refused (bad request, folder gone, too large): the same request
+    // gets the same answer, so it is not tried again (CL-090). Only the request that makes the
+    // file or its session: inside a session 404 means the session is gone, and a new one helps.
+    if (!err.code && (op === 'upload' || op === 'createUploadSession') && [400, 404, 413].includes(resp.status)) err.permanent = true;
     return err;
 }
 

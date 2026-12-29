@@ -110,6 +110,10 @@ function isInvalidGrant(err) {
 }
 
 // Drive refuses an upload into a full account with 403, reason storageQuotaExceeded (CL-021).
+// Answers to an upload that the same request will get again: a bad request, a folder that is
+// gone, a body too large. A retry cannot help, so the error says so (CL-090).
+const UPLOAD_REJECTED_STATUS = new Set([400, 404, 413]);
+
 function isStorageFull(err) {
     const data = err && err.response && err.response.data;
     const errors = [...((err && err.errors) || []), ...((data && data.error && data.error.errors) || [])];
@@ -473,6 +477,7 @@ class GoogleProvider extends CloudProvider {
         } catch (err) {
             if (watchdog.reason) throw watchdog.reason; // stalled, canceled or the local file failed
             if (isStorageFull(err)) throw Object.assign(new Error('NOT_ENOUGH_SPACE: the Google Drive storage of this account is full'), { code: 'NOT_ENOUGH_SPACE' });
+            if (err && UPLOAD_REJECTED_STATUS.has(err.status)) err.permanent = true;
             this._handleAuthError(err);
         } finally {
             clearTimeout(answerTimer);
