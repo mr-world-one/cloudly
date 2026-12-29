@@ -1126,26 +1126,46 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             setStatus(t('loading'));
 
-            if (state.diskId === ALL_DRIVES_ID) {
-                if (!state.allCtx.activeDiskId) {
-                    const res = await window.api.listAllItems({ pageSize: 200 });
-                    state.items = (res && res.items) ? res.items : [];
-                } else {
-                    const folderId = currentFolderId() || 'root';
-                    const res = await window.api.listFiles(state.allCtx.activeDiskId, folderId, { pageSize: 200 });
-                    const items = (res && res.items) ? res.items : [];
-                    state.items = items.map(it => ({ ...it, _diskId: state.allCtx.activeDiskId, _diskName: state.allCtx.diskName }));
+            // A folder is read to its last page (CL-018): the first page is shown at once, the
+            // whole folder when every page is there. A newer loadFolder stops this one.
+            let shown = false;
+            const show = (items) => {
+                state.items = items;
+                if (!shown) {
+                    shown = true;
+                    resetSelection();
+                    renderDetails(null);
                 }
-            } else {
-                const folderId = currentFolderId();
-                const res = await window.api.listFiles(state.diskId, folderId, { pageSize: 200 });
-                state.items = (res && res.items) ? res.items : [];
-            }
+                applySearchAndSort();
+                updateSelectionUI(); // keeps what the user selected while more pages came in
+                updateNavButtons();
+            };
 
-            resetSelection();
-            applySearchAndSort();
-            renderDetails(null);
-            updateNavButtons();
+            let items;
+            if (state.diskId === ALL_DRIVES_ID && !state.allCtx.activeDiskId) {
+                const res = await window.api.listAllItems({ pageSize: 200 });
+                items = (res && res.items) ? res.items : [];
+            } else {
+                const all = state.diskId === ALL_DRIVES_ID;
+                const diskId = all ? state.allCtx.activeDiskId : state.diskId;
+                const diskName = state.allCtx.diskName;
+                const folderId = currentFolderId() || 'root';
+                items = [];
+                let pageToken = null;
+                do {
+                    const res = await window.api.listFiles(diskId, folderId, pageToken ? { pageSize: 200, pageToken } : { pageSize: 200 });
+                    if (loadFolderCounter !== currentCounter) return;
+                    const page = (res && res.items) ? res.items : [];
+                    items.push(...(all ? page.map(it => ({ ...it, _diskId: diskId, _diskName: diskName })) : page));
+                    pageToken = (res && res.nextPageToken) || null;
+                    if (pageToken) {
+                        if (!shown) show(items.slice());
+                        setStatus(`${t('loading')} ${items.length}`);
+                    }
+                } while (pageToken);
+            }
+            if (loadFolderCounter !== currentCounter) return;
+            show(items);
             setStatus(t('ready'));
 
             const distributedItems = state.items.filter(it => it && it.isDistributed && (it.manifestFileId || it.id));
@@ -1187,6 +1207,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
         } catch (e) {
+            if (loadFolderCounter !== currentCounter) return; // the view shows another folder now
             console.error(e);
             setStatus(t('error'));
             iAlert(friendlyError(e));

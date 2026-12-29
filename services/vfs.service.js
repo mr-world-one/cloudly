@@ -199,15 +199,12 @@ class VirtualFS {
         return { items: [], nextPageToken: null };
     }
 
-    async listAllItems(options = {}) {
-        // Aggregates root listing of each disk. Used by UI "All drives" mode.
-        const pageSize = Number(options.pageSize || 200);
-
+    async listAllItems() {
+        // The whole root of each disk, every page (CL-018), for the "All drives" view.
         const disks = this.listDisks();
         const results = await Promise.allSettled(
             disks.map(async (d) => {
-                const res = await this.listFiles(d.id, 'root', { pageSize });
-                const items = (res && res.items) ? res.items : [];
+                const items = await this._listAllChildren(d.id, 'root', Infinity);
                 // Tag each item with its disk so actions (rename/download) can route correctly.
                 return items.map(it => ({
                     ...it,
@@ -392,9 +389,8 @@ class VirtualFS {
     }
 
     async findDistributedManifestsInRoot(disk) {
-        // returns manifest items in root
-        const res = await this.listFiles(disk, 'root', { pageSize: 200 });
-        const items = (res && res.items) ? res.items : [];
+        // manifest items in root, every page (CL-018)
+        const items = await this._listAllChildren(disk, 'root');
         return items.filter(it => (it.type === 'file') && names.isManifestName(it.name));
     }
 
