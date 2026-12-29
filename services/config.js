@@ -25,48 +25,33 @@ function pickFirst(...vals) {
     return '';
 }
 
+// The installed app takes its OAuth settings only from resources/oauth-clients.json, which the
+// build writes: client IDs, redirect URIs, tenant, scopes, port, no secrets (CL-012). A
+// config.json or .env in the working folder or next to the exe, CLOUDLY_CONFIG_PATH or an
+// OAuth environment variable would otherwise swap its OAuth clients for someone else's
+// (CL-016). Development keeps the local config.json and .env.
+const PACKAGED = (() => {
+    try {
+        const { app } = require('electron'); // under plain Node this is the path of electron.exe
+        return !!(app && app.isPackaged);
+    } catch {
+        return false;
+    }
+})();
+
+// An environment variable that may change the settings: in development only.
+function devEnv(name) {
+    return PACKAGED ? undefined : process.env[name];
+}
+
 function loadConfig() {
-    const cwd = process.cwd();
-
-    // 1) CLOUDLY_CONFIG_PATH (explicit)
-    const explicitPath = process.env.CLOUDLY_CONFIG_PATH;
-    const explicit = readJsonIfExists(explicitPath);
-    if (explicit) return explicit;
-
-    // 2) config.json next to current working directory (portable/unpacked)
-    const local = readJsonIfExists(path.join(cwd, 'config.json'));
-    if (local) return local;
-
-    // 3) the public OAuth settings of an installed app: client IDs, redirect URIs, tenant,
-    //    scopes, port; no secrets (CL-012). The build writes them into resources.
-    try {
-        const fromResources = readJsonIfExists(process.resourcesPath ? path.join(process.resourcesPath, 'oauth-clients.json') : null);
-        if (fromResources) return fromResources;
-    } catch {
-        // ignore
+    if (PACKAGED) {
+        return readJsonIfExists(process.resourcesPath ? path.join(process.resourcesPath, 'oauth-clients.json') : null) || {};
     }
-
-    // 4) config.json next to the executable (portable workflows)
-    try {
-        // Lazy-require to avoid hard dependency during tooling/tests
-        // eslint-disable-next-line global-require
-        const electron = require('electron');
-        const app = electron && (electron.app || (electron.remote && electron.remote.app));
-        if (app && typeof app.getPath === 'function') {
-            const exe = app.getPath('exe');
-            const exeDir = exe ? path.dirname(exe) : null;
-            const fromExeDir = readJsonIfExists(exeDir ? path.join(exeDir, 'config.json') : null);
-            if (fromExeDir) return fromExeDir;
-        }
-    } catch {
-        // ignore
-    }
-
-    // 5) config.json next to this file (dev/fallback)
-    const adjacent = readJsonIfExists(path.join(__dirname, '..', 'config.json'));
-    if (adjacent) return adjacent;
-
-    return {};
+    return readJsonIfExists(process.env.CLOUDLY_CONFIG_PATH)
+        || readJsonIfExists(path.join(process.cwd(), 'config.json'))
+        || readJsonIfExists(path.join(__dirname, '..', 'config.json'))
+        || {};
 }
 
 const _cfg = loadConfig();
@@ -87,18 +72,20 @@ function getOAuthCallbackPort() {
     const cfg = getConfig();
     const oauth = (cfg && cfg.oauth) ? cfg.oauth : {};
     const fromCfg = oauth.callbackPort;
-    const fromEnv = process.env.OAUTH_CALLBACK_PORT;
+    const fromEnv = devEnv('OAUTH_CALLBACK_PORT');
     const n = Number(fromEnv || fromCfg);
     return Number.isFinite(n) && n > 0 ? n : 42813;
 }
 
 function resolveOAuthValue(providerId, key, envName) {
-    const fromEnv = process.env[envName];
+    const fromEnv = devEnv(envName);
     const fromCfg = getOAuthConfig(providerId)[key];
     return pickFirst(fromEnv, fromCfg);
 }
 
 module.exports = {
+    PACKAGED,
+    devEnv,
     getConfig,
     getOAuthConfig,
     getOAuthCallbackPort,

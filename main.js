@@ -21,7 +21,8 @@ const cloudlyNames = require('./services/cloudly-names.js');
 const { createIpcGuard, f } = require('./services/ipc-guard.js');
 const { partialPathFor, checkReplaceable, replaceWith } = require('./services/safe-save.js');
 
-dotenv.config();
+// .env only in development: next to an installed app it could swap its OAuth clients (CL-016).
+if (!app.isPackaged) dotenv.config();
 
 // The disk list survives restarts (CL-006); disk adapters share one token store, encrypted
 // by the OS (CL-011).

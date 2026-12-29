@@ -1,7 +1,7 @@
 const { CloudProvider } = require('./cloud-provider.js');
 const { OAuth2Client } = require('google-auth-library');
 const { google } = require('googleapis');
-const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
+const { resolveOAuthValue, getOAuthConfig, devEnv } = require('../services/config.js');
 const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
 const { Readable } = require('stream');
 const { createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
@@ -144,7 +144,7 @@ class GoogleProvider extends CloudProvider {
         this.redirectUri = resolveOAuthValue('google', 'redirectUri', 'GOOGLE_REDIRECT_URI');
 
         const cfgScopes = (getOAuthConfig('google') || {}).scopes;
-        const rawScopes = process.env.GOOGLE_SCOPES || (Array.isArray(cfgScopes) ? cfgScopes.join(',') : cfgScopes);
+        const rawScopes = devEnv('GOOGLE_SCOPES') || (Array.isArray(cfgScopes) ? cfgScopes.join(',') : cfgScopes);
 
         this.scopes = (rawScopes || 'https://www.googleapis.com/auth/drive.metadata.readonly')
             .toString()

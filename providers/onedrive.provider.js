@@ -1,6 +1,6 @@
 const { CloudProvider } = require('./cloud-provider.js');
 const crypto = require('crypto');
-const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
+const { resolveOAuthValue, getOAuthConfig, devEnv } = require('../services/config.js');
 const { sendBuffer, uploadSizeMismatch } = require('../services/upload-request.js');
 const { DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
 
@@ -183,11 +183,11 @@ class OneDriveProvider extends CloudProvider {
         this.redirectUri = resolveOAuthValue('onedrive', 'redirectUri', 'MS_REDIRECT_URI');
 
         const cfg = getOAuthConfig('onedrive') || {};
-        this.tenant = (process.env.MS_TENANT_ID || cfg.tenant || 'common').toString().trim();
+        this.tenant = (devEnv('MS_TENANT_ID') || cfg.tenant || 'common').toString().trim();
 
         // NOTE: rename requires a write scope.
         const cfgScopes = cfg.scopes;
-        const rawScopes = process.env.MS_SCOPES || (Array.isArray(cfgScopes) ? cfgScopes.join(' ') : cfgScopes);
+        const rawScopes = devEnv('MS_SCOPES') || (Array.isArray(cfgScopes) ? cfgScopes.join(' ') : cfgScopes);
         this.scopes = parseScopes(rawScopes, ['offline_access', 'Files.ReadWrite']);
 
         // Pacing of upload fragment retries (instance fields so tests can shorten them).
