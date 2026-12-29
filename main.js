@@ -18,6 +18,7 @@ const { startOAuthCallbackServer } = require('./services/oauth-callback-server.j
 const { getOAuthCallbackPort } = require('./services/config.js');
 const { toNodeReadable, chainStreams, createTransferWatchdog } = require('./services/stream-utils.js');
 const cloudlyNames = require('./services/cloudly-names.js');
+const { createIpcGuard, f } = require('./services/ipc-guard.js');
 
 dotenv.config();
 
@@ -30,6 +31,15 @@ const vfs = new VirtualFS({
 let win;
 let tray;
 let oauthServer;
+
+// IPC is accepted only from the main window showing this page, with checked arguments (CL-014).
+const PAGE_PATH = path.join(__dirname, 'renderer', 'index.html');
+const ipc = createIpcGuard({
+    ipcMain,
+    pagePath: PAGE_PATH,
+    getWebContents: () => (win && !win.isDestroyed() ? win.webContents : null)
+});
+const MAX_NAME = 1024; // file, folder and suggested names from the page
 
 const dragCache = new Map();
 
@@ -333,7 +343,7 @@ function createWindow() {
     }
 
     // The window never leaves our page: other pages would get window.api from the preload (CL-009).
-    const pagePath = path.join(__dirname, "renderer/index.html");
+    const pagePath = PAGE_PATH;
     lockToPage(win.webContents, pagePath);
     win.loadFile(pagePath);
 
@@ -402,15 +412,19 @@ app.whenReady().then(async () => {
     createTray();
 });
 
-ipcMain.handle('cancel-transfer', (_, { jobId }) => {
+ipc.handle('cancel-transfer', { jobId: f.hex(16) }, (_, { jobId }) => {
     cancelJob(jobId);
     return { ok: true };
 });
 
-ipcMain.handle("ping", () => "pong from backend");
-ipcMain.handle("list-disks", () => vfs.listDisks());
+ipc.handle('ping', null, () => "pong from backend");
+ipc.handle('list-disks', null, () => vfs.listDisks());
 
-ipcMain.handle("list-files", async (_, { disk, folderId, options }) => {
+ipc.handle('list-files', {
+    disk: f.diskId,
+    folderId: f.optional(f.itemId, 'root'),
+    options: f.optional(f.object({ pageSize: f.optional(f.int(1, 1000)), pageToken: f.optional(f.text(8192)) }), {})
+}, async (_, { disk, folderId, options }) => {
     const res = await vfs.listFiles(disk, folderId, options || {});
     const items = (res && res.items) ? res.items : [];
 
@@ -448,7 +462,7 @@ ipcMain.handle("list-files", async (_, { disk, folderId, options }) => {
     return { ...res, items: [...virtuals, ...filtered] };
 });
 
-ipcMain.handle("list-all-items", async (_, { options }) => {
+ipc.handle('list-all-items', { options: f.optional(f.object({ pageSize: f.optional(f.int(1, 1000)) }), {}) }, async (_, { options }) => {
     const res = await vfs.listAllItems(options || {});
     const items = (res && res.items) ? res.items : [];
 
@@ -479,7 +493,7 @@ ipcMain.handle("list-all-items", async (_, { options }) => {
     return { ...res, items: out, nextPageToken: null };
 });
 
-ipcMain.handle('download-distributed-saveas', async (_, { disk, manifestFileId, suggestedName }) => {
+ipc.handle('download-distributed-saveas', { disk: f.diskId, manifestFileId: f.itemId, suggestedName: f.optional(f.text(MAX_NAME)) }, async (_, { disk, manifestFileId, suggestedName }) => {
     const jobId = newJob();
     let outPath = null;
 
@@ -539,7 +553,7 @@ ipcMain.handle('download-distributed-saveas', async (_, { disk, manifestFileId, 
     }
 });
 
-ipcMain.handle('download-file-saveas', async (_, { disk, fileId }) => {
+ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (_, { disk, fileId }) => {
     const jobId = newJob();
     let outPath = null;
     let dl = null;
@@ -593,7 +607,7 @@ ipcMain.handle('download-file-saveas', async (_, { disk, fileId }) => {
     }
 });
 
-ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderName }) => {
+ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, folderName: f.optional(f.text(MAX_NAME)) }, async (_, { disk, folderId, folderName }) => {
     const jobId = newJob();
     let outPath = null;
     let output = null;
@@ -699,11 +713,11 @@ ipcMain.handle('download-folder-zip-saveas', async (_, { disk, folderId, folderN
     }
 });
 
-ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
+ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, { disk, fileId }) => {
     const key = `${disk}:${fileId}`;
     const existing = dragCache.get(key);
     if (existing && existing.path && fs.existsSync(existing.path)) {
-        return { ok: true, path: existing.path, name: existing.name };
+        return { ok: true, token: existing.token, name: existing.name };
     }
 
     const jobId = newJob();
@@ -725,7 +739,9 @@ ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
         sendProgress({ jobId, label: `Ready to drag ${streamResRaw.name}`, done: true });
         finishJob(jobId);
 
-        dragCache.set(key, { path: tmpPath, name: path.basename(tmpPath), ts: Date.now() });
+        // The page names this file to start-file-drag by the token, never by its path (CL-014).
+        const entry = { path: tmpPath, name: path.basename(tmpPath), ts: Date.now(), token: crypto.randomBytes(16).toString('hex') };
+        dragCache.set(key, entry);
 
         if (dragCache.size > 50) {
             const entries = [...dragCache.entries()].sort((a, b) => a[1].ts - b[1].ts);
@@ -736,7 +752,7 @@ ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
             }
         }
 
-        return { ok: true, path: tmpPath, name: path.basename(tmpPath), jobId };
+        return { ok: true, token: entry.token, name: entry.name, jobId };
     } catch (err) {
         const e = (dl && dl.watchdog.reason) || err;
         const msg = String((e && e.message) ? e.message : e);
@@ -765,7 +781,11 @@ ipcMain.handle('prepare-drag-file', async (_, { disk, fileId }) => {
     }
 });
 
-ipcMain.handle('start-file-drag', async (event, { filePath }) => {
+ipc.handle('start-file-drag', { token: f.hex(32) }, async (event, { token }) => {
+    // Only a file that prepare-drag-file downloaded: startDrag hands the OS whatever file
+    // it is given, so a path from the page is never used (CL-014).
+    const entry = [...dragCache.values()].find(e => e.token === token);
+    const filePath = entry ? entry.path : null;
     if (!filePath || !fs.existsSync(filePath)) return { ok: false };
     const wc = event.sender;
 
@@ -792,18 +812,18 @@ ipcMain.handle('start-file-drag', async (event, { filePath }) => {
     return { ok: true };
 });
 
-ipcMain.handle('rename-item', async (_, { disk, itemId, newName }) => {
+ipc.handle('rename-item', { disk: f.diskId, itemId: f.itemId, newName: f.text(MAX_NAME, { nonEmpty: true }) }, async (_, { disk, itemId, newName }) => {
     return await vfs.rename(disk, itemId, newName);
 });
 
-ipcMain.handle('get-providers', () => vfs.getProviders());
+ipc.handle('get-providers', null, () => vfs.getProviders());
 
-ipcMain.handle('add-disk', (_, { providerId, position }) => {
+ipc.handle('add-disk', { providerId: f.pattern(/^[a-z]{1,32}$/), position: f.optional(f.int(0, 100000)) }, (_, { providerId, position }) => {
     const disk = vfs.addDisk(providerId, position);
     return { disk, disks: vfs.listDisks() };
 });
 
-ipcMain.handle('remove-disk', async (_, { diskId }) => {
+ipc.handle('remove-disk', { diskId: f.diskId }, async (_, { diskId }) => {
     // Disconnects the account too (see VirtualFS.removeDisk); throws if that fails.
     const idx = await vfs.removeDisk(diskId);
     if (idx !== -1) {
@@ -822,7 +842,7 @@ ipcMain.handle('remove-disk', async (_, { diskId }) => {
     return { index: idx, disks: vfs.listDisks() };
 });
 
-ipcMain.handle('provider-status', async (_, { providerId }) => {
+ipc.handle('provider-status', { providerId: f.diskId }, async (_, { providerId }) => {
     try {
         // providerId may be a diskId (e.g. google-2) in multi-account mode.
         const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
@@ -838,7 +858,7 @@ ipcMain.handle('provider-status', async (_, { providerId }) => {
     }
 });
 
-ipcMain.handle('start-auth', async (_, { providerId }) => {
+ipc.handle('start-auth', { providerId: f.diskId }, async (_, { providerId }) => {
     try {
         // providerId is a disk id (e.g. google-2).
         const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
@@ -861,7 +881,7 @@ ipcMain.handle('start-auth', async (_, { providerId }) => {
     }
 });
 
-ipcMain.handle('disconnect', async (_, { providerId }) => {
+ipc.handle('disconnect', { providerId: f.diskId }, async (_, { providerId }) => {
     try {
         const adapter = (vfs.adapters && vfs.adapters[providerId]) ? vfs.adapters[providerId] : null;
         if (adapter && typeof adapter.disconnect === 'function') {
@@ -891,6 +911,29 @@ ipcMain.handle('disconnect', async (_, { providerId }) => {
     }
 });
 
+// A file picked in the upload dialog that waits for the user to confirm a distributed
+// upload: the page gets a token for it, never its path, and the second step names the file
+// by that token (CL-014). token -> { filePath, disk, expiresAt }; each token works once.
+const UPLOAD_PICK_TTL_MS = 30 * 60 * 1000;
+const uploadPicks = new Map();
+
+function rememberUploadPick(filePath, disk) {
+    const now = Date.now();
+    for (const [t, p] of uploadPicks) if (p.expiresAt <= now) uploadPicks.delete(t);
+    const token = crypto.randomBytes(16).toString('hex');
+    uploadPicks.set(token, { filePath, disk, expiresAt: now + UPLOAD_PICK_TTL_MS });
+    return token;
+}
+
+function takeUploadPick(token, disk) {
+    const pick = uploadPicks.get(token);
+    uploadPicks.delete(token);
+    if (!pick || pick.expiresAt <= Date.now() || pick.disk !== disk) {
+        throw Object.assign(new Error('UPLOAD_PICK_GONE: pick the file again'), { code: 'UPLOAD_PICK_GONE' });
+    }
+    return pick.filePath;
+}
+
 // Since Electron 43 a dialog without defaultPath opens in Downloads, not in the folder used
 // last (CL-013), so the app remembers the folder a file to upload was last picked from.
 function dialogStateFile() {
@@ -915,12 +958,19 @@ function rememberUploadDir(filePath) {
     }
 }
 
-ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
+ipc.handle('upload-file-dialog', {
+    disk: f.diskId,
+    options: f.optional(f.object({
+        forceDistributed: f.optional(f.bool),
+        replicationFactor: f.optional(f.oneOf([1, 2])),
+        uploadToken: f.optional(f.hex(32))
+    }), {})
+}, async (_, { disk, options = {} }) => {
     const jobId = newJob();
 
     try {
         const forceDistributed = !!options.forceDistributed;
-        let filePath = options.filePath || null;
+        let filePath = options.uploadToken ? takeUploadPick(options.uploadToken, disk) : null;
 
         if (!filePath) {
             const startDir = lastUploadDir();
@@ -988,7 +1038,7 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
                 mode: 'distributed',
                 needsConfirm: true,
                 reason: 'NOT_ENOUGH_SPACE',
-                filePath,
+                uploadToken: rememberUploadPick(filePath, disk),
                 name,
                 size,
                 diskQuota,
@@ -1049,7 +1099,6 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
             size,
             targetDiskId: disk,
             replicationFactor,
-            placementPlan: options && options.placementPlan ? options.placementPlan : undefined,
             createChunkStream: (start, end) => {
                 const chunkIdx = Math.floor(start / chunkSize);
                 const hash = crypto.createHash('sha256');
@@ -1131,7 +1180,7 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
     }
 });
 
-ipcMain.handle('download-file', async (_, { disk, fileId }) => {
+ipc.handle('download-file', { disk: f.diskId, fileId: f.itemId }, async (_, { disk, fileId }) => {
     const jobId = newJob();
     let tmpPath = null;
     let dl = null;
@@ -1176,15 +1225,15 @@ ipcMain.handle('download-file', async (_, { disk, fileId }) => {
     }
 });
 
-ipcMain.handle('delete-item', async (_, { disk, itemId }) => {
+ipc.handle('delete-item', { disk: f.diskId, itemId: f.itemId }, async (_, { disk, itemId }) => {
     return await vfs.deleteItem(disk, itemId);
 });
 
-ipcMain.handle('delete-distributed', async (_, { disk, manifestFileId }) => {
+ipc.handle('delete-distributed', { disk: f.diskId, manifestFileId: f.itemId }, async (_, { disk, manifestFileId }) => {
     return await vfs.deleteDistributedByManifestFileId(disk, manifestFileId);
 });
 
-ipcMain.handle('open-distributed', async (_, { disk, manifestFileId }) => {
+ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, async (_, { disk, manifestFileId }) => {
     const jobId = newJob();
     let tmpPath = null;
 
@@ -1233,7 +1282,7 @@ ipcMain.handle('open-distributed', async (_, { disk, manifestFileId }) => {
     }
 });
 
-ipcMain.handle('find-duplicates', async (_, { options }) => {
+ipc.handle('find-duplicates', { options: f.optional(f.object({ mode: f.optional(f.oneOf(['quick', 'deep'])), maxItemsPerDisk: f.optional(f.int(1, 100000)) }), {}) }, async (_, { options }) => {
     // Run as a cancelable job with progress updates.
     const jobId = newJob();
 
@@ -1415,13 +1464,13 @@ function writeDiskAliases(aliases) {
     }
 }
 
-ipcMain.handle('get-disk-aliases', () => {
+ipc.handle('get-disk-aliases', null, () => {
     return { aliases: readDiskAliases() };
 });
 
-ipcMain.handle('set-disk-alias', (_, { diskId, alias }) => {
-    const id = String(diskId || '').trim();
-    if (!id) return { ok: false };
+ipc.handle('set-disk-alias', { diskId: f.diskId, alias: f.optional(f.text(256), '') }, (_, { diskId, alias }) => {
+    const id = diskId;
+    if (!vfs.listDisks().some(d => d.id === id)) return { ok: false };
 
     const a = (alias === null || alias === undefined) ? '' : String(alias);
     const trimmed = a.trim();
@@ -1434,11 +1483,11 @@ ipcMain.handle('set-disk-alias', (_, { diskId, alias }) => {
     return { ok: true, aliases };
 });
 
-ipcMain.handle('get-disk-quota', async (_, { disk }) => {
+ipc.handle('get-disk-quota', { disk: f.diskId }, async (_, { disk }) => {
     return await vfs.getDiskQuota(disk);
 });
 
-ipcMain.handle('read-distributed-manifest', async (_, { disk, manifestFileId, name }) => {
+ipc.handle('read-distributed-manifest', { disk: f.diskId, manifestFileId: f.optional(f.itemId), name: f.optional(f.text(MAX_NAME)) }, async (_, { disk, manifestFileId, name }) => {
     // disk: which disk to read from
     // manifestFileId: id of the manifest file on that disk (see services/cloudly-names.js)
     // name is optional and only used as fallback for finding the manifest by filename

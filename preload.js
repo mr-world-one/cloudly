@@ -20,7 +20,8 @@ contextBridge.exposeInMainWorld('api', {
     deleteDistributed: (disk, manifestFileId) => ipcRenderer.invoke('delete-distributed', { disk, manifestFileId }),
 
     prepareDragFile: (disk, fileId) => ipcRenderer.invoke('prepare-drag-file', { disk, fileId }),
-    startFileDrag: (filePath) => ipcRenderer.invoke('start-file-drag', { filePath }),
+    // token: from prepareDragFile; main never takes a path from the page (CL-014)
+    startFileDrag: (token) => ipcRenderer.invoke('start-file-drag', { token }),
 
     cancelTransfer: (jobId) => ipcRenderer.invoke('cancel-transfer', { jobId }),
     onTransferProgress: (handler) => {

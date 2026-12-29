@@ -138,6 +138,18 @@ function uploadedItem(json, size, providerId) {
     };
 }
 
+// A page link (@odata.nextLink) is fetched with the access token, so it must point at Graph
+// itself. It reaches listFiles from the page too (options.pageToken), and a made-up one
+// would hand the token to any server (CL-014).
+function graphPageLink(link) {
+    let u = null;
+    try { u = new URL(String(link)); } catch { /* not a URL */ }
+    if (!u || u.protocol !== 'https:' || u.hostname !== 'graph.microsoft.com' || u.port || u.username || u.password) {
+        throw Object.assign(new Error('Graph list: the page link does not point at https://graph.microsoft.com'), { code: 'BAD_PAGE_LINK' });
+    }
+    return u.href;
+}
+
 // Best effort, not awaited: an abandoned session is otherwise kept by the server until it
 // expires. Runs with its own timeout because the upload's signal may already be aborted.
 function cancelUploadSession(uploadUrl) {
@@ -293,7 +305,7 @@ class OneDriveProvider extends CloudProvider {
 
         let url;
         if (skipToken) {
-            url = skipToken;
+            url = graphPageLink(skipToken);
         } else {
             const base = folderId === 'root'
                 ? 'https://graph.microsoft.com/v1.0/me/drive/root/children'

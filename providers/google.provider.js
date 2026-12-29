@@ -74,6 +74,12 @@ function isInvalidGrant(err) {
     return msg.includes('invalid_grant') || errorCode === 'invalid_grant';
 }
 
+// A value inside '...' in a Drive query: \ and ' must be escaped, or the value could
+// rewrite the query (CL-014).
+function driveQueryString(value) {
+    return String(value).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
+
 class GoogleProvider extends CloudProvider {
     constructor(options = {}) {
         super('google', 'Google Drive', options);
@@ -170,7 +176,7 @@ class GoogleProvider extends CloudProvider {
 
             const pageSize = Number(options.pageSize || 50);
             const pageToken = options.pageToken || undefined;
-            const q = `'${folderId}' in parents and trashed = false`;
+            const q = `'${driveQueryString(folderId)}' in parents and trashed = false`;
 
             const res = await drive.files.list({
                 q,

@@ -946,10 +946,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
                         setStatus(t('preparingDrag'));
                         const prep = await window.api.prepareDragFile(disk, it.id);
-                        if (prep && prep.ok && prep.path) {
+                        if (prep && prep.ok && prep.token) {
                             // Required: setData to allow dragstart in some browsers
                             try { e.dataTransfer.setData('text/plain', it.name || 'file'); } catch { /* ignore */ }
-                            await window.api.startFileDrag(prep.path);
+                            await window.api.startFileDrag(prep.token);
                         }
                         setStatus(t('ready'));
                     } catch (err) {
@@ -1603,7 +1603,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 setStatus(t('uploadingDistributed'));
                 const up2 = await window.api.uploadFileDialog(targetDiskId, {
                     forceDistributed: true,
-                    filePath: res.filePath,
+                    uploadToken: res.uploadToken, // the file picked above (CL-014)
                     replicationFactor: chosenR
                 });
 

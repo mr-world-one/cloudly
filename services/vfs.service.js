@@ -8,6 +8,7 @@ const path = require('path');
 const { toNodeReadable, createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('./stream-utils.js');
 const names = require('./cloudly-names.js');
 const { DiskStore, parseDiskId } = require('./disk-store.js');
+const { assertItemId } = require('./ids.js');
 
 class VirtualFS {
     // diskStorePath: where the disk list is kept between launches (CL-006); without it the
@@ -26,7 +27,8 @@ class VirtualFS {
         this.stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS;
 
         // adapters are per-disk now: key is diskId (e.g. google-1), plus a fallback per provider
-        this.adapters = {};
+        // No prototype: a disk id such as '__proto__' or 'constructor' finds no adapter (CL-014).
+        this.adapters = Object.create(null);
 
         this.tokenStore = tokenStore;
         this.diskStore = diskStorePath ? new DiskStore(diskStorePath) : null;
@@ -169,8 +171,11 @@ class VirtualFS {
         return index;
     }
 
+    // Item ids are checked here too, whatever their source (the page, a manifest): they go
+    // into API URLs (CL-014, services/ids.js).
     async listFiles(disk, folderId = 'root', options = {}) {
         if (!disk) return { items: [], nextPageToken: null };
+        assertItemId(folderId, 'folder id');
         const adapter = this.adapters[disk];
 
         if (adapter && typeof adapter.listFiles === 'function') {
@@ -272,6 +277,7 @@ class VirtualFS {
 
     async download(disk, fileId) {
         if (!disk) throw new Error('Missing disk');
+        assertItemId(fileId, 'file id');
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.download !== 'function') {
             throw new Error('Download is not supported for this provider');
@@ -281,6 +287,7 @@ class VirtualFS {
 
     async downloadStream(disk, fileId, { signal } = {}) {
         if (!disk) throw new Error('Missing disk');
+        assertItemId(fileId, 'file id');
         const adapter = this.adapters[disk];
 
         if (adapter && typeof adapter.downloadStream === 'function') {
@@ -299,6 +306,7 @@ class VirtualFS {
 
     async rename(disk, itemId, newName) {
         if (!disk) throw new Error('Missing disk');
+        assertItemId(itemId);
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.rename !== 'function') {
             throw new Error('Rename is not supported for this provider');
@@ -330,6 +338,7 @@ class VirtualFS {
     // an existing one whatever the value.
     async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal, conflictBehavior }) {
         if (!disk) throw new Error('Missing disk');
+        assertItemId(folderId, 'folder id');
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.uploadStream !== 'function') {
             throw new Error('Upload is not supported for this provider');
@@ -342,6 +351,7 @@ class VirtualFS {
     // Cloudly's own leftovers that the user never saw, e.g. the parts of a failed upload.
     async deleteFile(disk, fileId, { permanent = false } = {}) {
         if (!disk) throw new Error('Missing disk');
+        assertItemId(fileId, 'file id');
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.deleteFile !== 'function') {
             throw new Error('Delete is not supported for this provider');
