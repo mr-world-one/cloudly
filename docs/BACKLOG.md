@@ -21,7 +21,6 @@ _(порожньо)_
 
 ### P1
 - [ ] **CL-059** · test — Ручна перевірка фіксів на справжніх акаунтах Google і OneDrive (чекліст)
-- [ ] **CL-069** · security — `npm audit`: 35 вразливостей у залежностях, з них у production 13 (1 critical `cross-spawn`, 3 high)
 - [ ] **CL-027** · bug — Якщо OAuth-сервер не стартував, вікна немає; запасний порт ламає redirect URI
 - [ ] **CL-030** · debt — Немає тестів, лінтера і CI
 - [ ] **CL-031** · debt — Змішані кодування (частина файлів у Windows-1251), загублені символи
@@ -58,6 +57,7 @@ _(порожньо)_
 - [ ] **CL-054** · release — README, LICENSE, privacy policy, ToS
 
 ### P3
+- [ ] **CL-092** · debt — Мажорні оновлення залежностей: googleapis 140 → 191 (gaxios 7), archiver 7 → 8 (ESM, інший API)
 - [ ] **CL-091** · ux — «Скасувати» під час читання квот перед завантаженням спрацьовує лише після відповіді дисків (до 20–30 с на мертвому з'єднанні)
 - [ ] **CL-090** · ux — Частину, яку хмара відкинула по суті (400, тека зникла), розподілене завантаження теж повторює: ту саму помилку видно на ~1,5 хв пізніше
 - [ ] **CL-089** · bug — Файл, змінений під час завантаження без зміни довжини, зберігається сумішшю старого й нового вмісту
@@ -117,6 +117,7 @@ _(порожньо)_
 - [x] **CL-035** · perf — Google оновлює токен перед кожним запитом (оновлений токен не зберігається) · 2026-12-29 · _хеш_
 - [x] **CL-036** · debt — Немає retry/backoff; збій оновлення токена OneDrive не скидає підключення · 2026-12-29 · _хеш_
 - [x] **CL-071** · security — У зібраному застосунку ввімкнені fuses Electron за замовчуванням: `Cloudly.exe` з `ELECTRON_RUN_AS_NODE=1` працює як звичайний Node · 2026-12-29 · _хеш_
+- [x] **CL-069** · security — `npm audit`: 35 вразливостей у залежностях, з них у production 13 (1 critical `cross-spawn`, 3 high) · 2026-12-29 · _хеш_
 
 ---
 
@@ -600,6 +601,7 @@ Preload викликає `upload-local-paths`, але в main такого об�
 ### CL-032 — Мертвий код
 **debt · P2**
 `providers/google.mock.js` разом із fallback (`services/vfs.service.js:82-86`); `renderer/icons.js` (ніде не підключається, дублює `renderer/app.js:284-297`); заглушка `upload()` (`providers/google.provider.js:371`); залежності `@microsoft/microsoft-graph-client` і `node-fetch` (в Electron є fetch). Ассети `cloudly_logo.actual.png` і `icon_*.png` ніде не використовуються: вирішити, чи потрібні. Прибрати логер кліків (`renderer/app.js:46-54`). Після CL-014: IPC-канал `ping`, якого немає в preload; у `provider-status` і `disconnect` гілки для старих ID провайдерів (`google`, `onedrive`) — guard пропускає лише ID дисків.
+- Невикористані devDependencies `sharp` і `png-to-ico` видалено в CL-069.
 
 ### CL-033 — Розбити main.js
 **debt · P2** · `main.js`
@@ -882,6 +884,7 @@ README, LICENSE (у `package.json` вказано ISC, автор порожні
 - спершу `npm audit fix` без `--force` (без мажорних оновлень) і повна регресія;
 - потім окремо мажорні: `archiver` 8, `googleapis` 191 (разом з google-auth-library), electron-builder 26.18+ і `sharp` 0.35. Для кожної — changelog і тести.
 - Також подумати про CL-032: невикористані `@microsoft/microsoft-graph-client` і `node-fetch` прибирають частину дерева залежностей.
+**Зроблено:** `npm audit fix` без мажорних оновлень: у production з 13 вразливостей (1 critical `cross-spawn`, 3 high) лишилось 9 moderate без critical і high. Невикористані `sharp` (high) і `png-to-ico` видалено. Ті, що лишились, нас не зачіпають: `uuid` (googleapis бере v4 без `buf`), `glob`/`minimatch` (archiver, а ми не користуємось `glob()`/`directory()`), `tar` і `semver` лише в electron-builder під час збірки. Мажорні оновлення — CL-092. Збірка з electron-builder 26.18 перевірена `test-cl071-build`.
 
 ### CL-070 — Непідключений диск і alert
 **ux · P3** · `renderer/app.js` (`loadFolder`, `friendlyError`)
@@ -1064,3 +1067,7 @@ Google вантажить файл одним запитом multipart (`files.c
 **ux · P3** · `services/vfs.service.js` (`freeSpace`, `spaceForParts`), `main.js`
 Перед завантаженням Cloudly читає квоти дисків. Після CL-036 такий запит на мертвому з'єднанні падає за 20–30 с, але сигнал скасування в нього не передається: «Скасувати» спрацьовує лише тоді. Помічено під час CL-036.
 **Як виправити:** передавати `signal` завантаження в `getQuota` (Google `_meta({ signal })`, OneDrive `_graph(url, { signal })`).
+
+### CL-092 — Мажорні оновлення залежностей
+**debt · P3** · `package.json`, `providers/google.provider.js`, `main.js` (ZIP)
+Після CL-069 `npm audit --omit=dev` показує 9 moderate. Їх прибирають лише мажорні оновлення. googleapis 191 тягне gaxios 7, що йде через fetch: треба перевірити `watchedSlices`, таймаути `_meta` і мок-хмари тестів. archiver 8 — це ESM з іншим API. Самі вразливості нас не зачіпають: `uuid` v3/v5/v6 з `buf` і `glob` ми не викликаємо. Помічено під час CL-069.
