@@ -1,7 +1,6 @@
 const { CloudProvider } = require('./cloud-provider.js');
 const { OAuth2Client } = require('google-auth-library');
 const { google } = require('googleapis');
-const { TokenStore } = require('../services/token-store.js');
 const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
 const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
 
@@ -84,7 +83,8 @@ class GoogleProvider extends CloudProvider {
     constructor(options = {}) {
         super('google', 'Google Drive', options);
 
-        this.tokenStore = new TokenStore();
+        // The TokenStore of the app, shared by all disks (CL-011).
+        this.tokenStore = options.tokenStore || null;
 
         // Bumped by disconnect() and by a completed sign-in: a code exchange that started
         // before must not save its token afterwards (it would reconnect a disconnected or

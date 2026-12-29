@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, shell, Tray, Menu, dialog, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, Tray, Menu, dialog, nativeImage, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -22,10 +22,12 @@ const { createIpcGuard, f } = require('./services/ipc-guard.js');
 
 dotenv.config();
 
-// The disk list survives restarts (CL-006); disk adapters share one token store.
+// The disk list survives restarts (CL-006); disk adapters share one token store, encrypted
+// by the OS (CL-011).
+const tokenStore = new TokenStore(path.join(app.getPath('userData'), 'tokens'), safeStorage);
 const vfs = new VirtualFS({
     diskStorePath: path.join(app.getPath('userData'), 'disks.json'),
-    tokenStore: new TokenStore()
+    tokenStore
 });
 
 let win;
@@ -373,7 +375,7 @@ function createTray() {
 
     const menu = Menu.buildFromTemplate([
         { label: "Open", click: () => win.show() },
-        { label: "Exit", click: () => app.exit() }
+        { label: "Exit", click: () => exitApp() }
     ]);
 
     tray.setToolTip("Cloudly");
@@ -382,6 +384,12 @@ function createTray() {
     tray.on("click", () => {
         win.isVisible() ? win.hide() : win.show();
     });
+}
+
+// Token saves run in the background (CL-011): let them finish, but do not wait for ever.
+async function exitApp() {
+    await Promise.race([tokenStore.flush(), new Promise(resolve => setTimeout(resolve, 5000))]);
+    app.exit();
 }
 
 // Ensure single instance to avoid OAuth callback port conflicts and duplicated background services.
@@ -408,6 +416,8 @@ app.whenReady().then(async () => {
         console.log('[paths] userData =', app.getPath('userData'));
     } catch { /* ignore */ }
 
+    // The page asks for disk states as soon as it loads: decrypt the tokens first (CL-011).
+    await tokenStore.load();
     // No OAuth server here: it runs only while a sign-in is pending (CL-010).
     createWindow();
     createTray();

@@ -102,9 +102,9 @@ class VirtualFS {
     // Create adapter instance bound to this diskId so tokens are per-account.
     _createAdapter(providerId, id) {
         let adapter = null;
-        if (providerId === 'google') adapter = new GoogleProvider({ accountKey: id });
-        else if (providerId === 'onedrive') adapter = new OneDriveProvider({ accountKey: id });
-        if (adapter && this.tokenStore) adapter.tokenStore = this.tokenStore;
+        const options = { accountKey: id, tokenStore: this.tokenStore };
+        if (providerId === 'google') adapter = new GoogleProvider(options);
+        else if (providerId === 'onedrive') adapter = new OneDriveProvider(options);
         return adapter;
     }
 

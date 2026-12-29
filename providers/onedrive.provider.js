@@ -1,6 +1,5 @@
 const { CloudProvider } = require('./cloud-provider.js');
 const crypto = require('crypto');
-const { TokenStore } = require('../services/token-store.js');
 const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
 
 // node-fetch v3 is ESM-only. In Electron/Node 18+ we can use global fetch.
@@ -168,7 +167,8 @@ function signInSuperseded() {
 class OneDriveProvider extends CloudProvider {
     constructor(options = {}) {
         super('onedrive', 'OneDrive', options);
-        this.tokenStore = new TokenStore();
+        // The TokenStore of the app, shared by all disks (CL-011).
+        this.tokenStore = options.tokenStore || null;
 
         // Bumped by disconnect() and by a completed sign-in. A token request that started
         // before (refresh, code exchange) must not save its answer afterwards: that would
