@@ -230,13 +230,13 @@ class GoogleProvider extends CloudProvider {
         return google.drive({ version: 'v3', auth: this._api.client });
     }
 
-    async getQuota() {
+    async getQuota({ signal } = {}) {
         this._ensureConfigured();
         this._ensureConnected();
 
         try {
             const drive = this._drive();
-            const res = await drive.about.get({ fields: 'storageQuota' }, this._meta());
+            const res = await drive.about.get({ fields: 'storageQuota' }, this._meta({ signal }));
             const q = res.data.storageQuota || {};
             const total = q.limit ? Number(q.limit) : undefined;
             const used = q.usage ? Number(q.usage) : undefined;

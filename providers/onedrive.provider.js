@@ -337,10 +337,10 @@ class OneDriveProvider extends CloudProvider {
         }
     }
 
-    async getQuota() {
+    async getQuota({ signal } = {}) {
         this._ensureConfigured();
 
-        const resp = await this._graph('https://graph.microsoft.com/v1.0/me/drive');
+        const resp = await this._graph('https://graph.microsoft.com/v1.0/me/drive', { signal });
 
         if (!resp.ok) {
             const text = await resp.text();

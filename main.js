@@ -1086,12 +1086,16 @@ function takeUploadPick(token, disk, folderId) {
 
 // Free bytes on a disk for a normal upload. Unknown (a plan without a limit, a quota that
 // cannot be read) counts as enough: the upload itself tells if it is not (CL-021).
-async function freeSpace(disk) {
+// jobId: Cancel of that job ends the wait for the answer (CL-091); the upload then ends too.
+async function freeSpace(disk, jobId) {
+    const watch = createTransferWatchdog({ isCanceled: () => isJobCanceled(jobId) });
     try {
-        const q = await vfs.getDiskQuota(disk);
+        const q = await vfs.getDiskQuota(disk, { signal: watch.signal });
         return q && typeof q.remaining === 'number' ? q.remaining : Infinity;
     } catch {
         return Infinity;
+    } finally {
+        watch.dispose();
     }
 }
 
@@ -1182,14 +1186,17 @@ ipc.handle('upload-file-dialog', {
         const mimeType = mime.lookup(name) || 'application/octet-stream';
 
         if (!forceDistributed) {
+            // First, so the page knows the job and Cancel works while the disk is asked for its
+            // free space (CL-091).
+            const label = `I18N:transfer.uploading/${name}`;
+            sendProgress({ jobId, label, transferred: 0, total: size, done: false });
             // Unknown free space (a plan without a limit, a quota that cannot be read) counts as
             // enough: if the cloud is full after all, it refuses the upload (CL-021).
-            if (await freeSpace(disk) < size) {
+            if (await freeSpace(disk, jobId) < size && !isJobCanceled(jobId)) {
+                sendProgress({ jobId, label, transferred: 0, total: size, done: true });
                 finishJob(jobId);
                 return await distributedOffer(disk, folderId, filePath, name, size, false);
             }
-            const label = `I18N:transfer.uploading/${name}`;
-            sendProgress({ jobId, label, transferred: 0, total: size, done: false });
             try {
                 const up = await uploadLocalStream(disk, { filePath, stat, folderId, name, mimeType, size, jobId, label });
                 sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
@@ -1588,7 +1595,7 @@ ipc.handle('upload-local-paths', {
     const jobId = newJob();
     try {
         sendProgress({ jobId, label: `I18N:transfer.uploading/${path.basename(filePaths[0])}`, done: false });
-        const batch = { disk, jobId, free: await freeSpace(disk), refused: false, uploaded: 0, failed: [], offers: [] };
+        const batch = { disk, jobId, free: await freeSpace(disk, jobId), refused: false, uploaded: 0, failed: [], offers: [] };
         for (const p of new Set(filePaths)) {
             if (isJobCanceled(jobId)) break;
             await uploadDroppedEntry(batch, folderId, p, '');

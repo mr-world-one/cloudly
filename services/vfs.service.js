@@ -396,24 +396,25 @@ class VirtualFS {
         return { connected: false, providerId };
     }
 
-    async getDiskQuota(disk) {
+    // signal: Cancel of the upload that asks (CL-091).
+    async getDiskQuota(disk, { signal } = {}) {
         if (!disk) throw new Error('Missing disk');
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.getQuota !== 'function') {
             return { total: undefined, used: undefined, remaining: undefined };
         }
-        return await adapter.getQuota();
+        return await adapter.getQuota({ signal });
     }
 
     // Free bytes on each disk for the parts of a distributed file. A plan without a limit has
     // no number: room for any part. A disk whose quota cannot be read (not connected, an
     // error) gets no part, and `error` says why (CL-074). fullDisks: their cloud has just
     // refused this file for lack of space (CL-021). -> [{ diskId, remaining, error? }]
-    async spaceForParts(disks, fullDisks = []) {
+    async spaceForParts(disks, fullDisks = [], signal) {
         return Promise.all(disks.map(async (diskId) => {
             if (fullDisks.includes(diskId)) return { diskId, remaining: 0 };
             try {
-                const q = await this.getDiskQuota(diskId);
+                const q = await this.getDiskQuota(diskId, { signal });
                 return { diskId, remaining: q && typeof q.remaining === 'number' ? Math.max(0, q.remaining) : Number.MAX_SAFE_INTEGER };
             } catch (e) {
                 return { diskId, remaining: 0, error: errMessage(e) };
@@ -486,7 +487,8 @@ class VirtualFS {
 
         // Parts go only to disks whose free space could be read (CL-074). If those cannot hold
         // R copies, nothing is uploaded, and the disks that did not answer are named.
-        const quotaEntries = await this.spaceForParts(disks, fullDisks);
+        const quotaEntries = await this.spaceForParts(disks, fullDisks, signal);
+        if (signal && signal.aborted) throw signal.reason; // canceled while the disks were asked
         if (!roomFor(quotaEntries.map(q => q.remaining), size, R)) {
             const off = quotaEntries.filter(q => q.error);
             if (off.length) console.warn('[vfs] disks not available for a distributed upload:', off.map(q => `${q.diskId}: ${q.error}`).join('; '));
