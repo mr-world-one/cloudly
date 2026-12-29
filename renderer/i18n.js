@@ -49,7 +49,6 @@
             uploadingDistributed: 'Uploading (distributed)...',
             canceled: 'Canceled',
             uploadFailed: 'Upload failed',
-            selectFile: 'Select a file...',
             selectDriveFirst: 'Select a drive first',
             selectSpecificDrive: 'Select a specific drive (not All drives)',
 
@@ -81,7 +80,6 @@
             cancelRequested: 'Cancel requested',
 
             // Context menu
-            uploadFile: 'Upload file...',
             copyName: 'Copy name',
             copyNames: 'Copy names',
             copyLink: 'Copy link',
@@ -201,7 +199,6 @@
             uploadingDistributed: 'Завантаження (розподілене)...',
             canceled: 'Скасовано',
             uploadFailed: 'Не вдалося завантажити',
-            selectFile: 'Оберіть файл...',
             selectDriveFirst: 'Спочатку оберіть диск',
             selectSpecificDrive: 'Оберіть конкретний диск (не “Всі диски”)',
 
@@ -233,7 +230,6 @@
             cancelRequested: 'Запит на скасування надіслано',
 
             // Context menu
-            uploadFile: 'Завантажити файл...',
             copyName: 'Копіювати назву',
             copyNames: 'Копіювати назви',
             copyLink: 'Копіювати посилання',

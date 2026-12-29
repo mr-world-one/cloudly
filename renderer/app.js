@@ -636,22 +636,6 @@ document.addEventListener('DOMContentLoaded', () => {
             menu.appendChild(sep);
         }
 
-        if (item.type === 'disk') {
-            addItem(t('uploadFile'), async () => {
-                try {
-                    setStatus(t('selectFile'));
-                    await window.api.uploadFileDialog(item.id);
-                    await loadFolder();
-                    setStatus(t('ready'));
-                } catch (e) {
-                    console.error(e);
-                    setStatus(t('error'));
-                    iAlert(`${t('uploadFailed')}: ${friendlyError(e)}`);
-                }
-            });
-            addSep();
-        }
-
         if (state.selectedIds.size > 1) {
             addItem(t('copyNames'), async () => {
                 const names = state.filteredItems.filter(it => state.selectedIds.has(it.id)).map(it => it.name).join('\n');
