@@ -90,6 +90,7 @@
             // Rename + validation
             newNameTitle: 'New name',
             renameFailed: 'Rename failed',
+            renamePartly: 'Renamed, but some copies of this file on other disks kept the old name. Rename it again to fix that.',
             renameSingleOnly: 'Select a single item to rename',
             unsupportedItem: 'Unsupported item',
             noDriveSelected: 'No drive selected',
@@ -240,6 +241,7 @@
             // Rename + validation
             newNameTitle: 'Нова назва',
             renameFailed: 'Не вдалося перейменувати',
+            renamePartly: 'Перейменовано, але частина копій цього файлу на інших дисках лишилася зі старою назвою. Перейменуйте його ще раз, щоб це виправити.',
             renameSingleOnly: 'Для перейменування оберіть один елемент',
             unsupportedItem: 'Непідтримуваний елемент',
             noDriveSelected: 'Диск не обрано',

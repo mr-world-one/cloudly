@@ -63,11 +63,11 @@ function displayNameFromManifestName(fileName) {
     return String(fileName || '').replace(MANIFEST_RE, '');
 }
 
-// Names a copy of this file's manifest can have on any disk (current and legacy scheme).
-function manifestNameCandidates(name, objectId) {
-    const out = [legacyManifestName(name)];
-    if (objectId) out.unshift(manifestName(name, objectId));
-    return out;
+// "<name>.cloudly-<tag>.manifest.json" -> "<tag>"; null for other names (legacy scheme too).
+// A rename changes the name but never the tag, so copies of a manifest are found by it (CL-058).
+function manifestTagOf(fileName) {
+    const m = /\.cloudly-([0-9a-f]{12})\.manifest\.json$/i.exec(String(fileName || ''));
+    return m ? m[1].toLowerCase() : null;
 }
 
 module.exports = {
@@ -80,5 +80,5 @@ module.exports = {
     isPartName,
     isInternalName,
     displayNameFromManifestName,
-    manifestNameCandidates
+    manifestTagOf
 };

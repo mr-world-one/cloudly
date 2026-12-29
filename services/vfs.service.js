@@ -305,13 +305,45 @@ class VirtualFS {
     }
 
     async rename(disk, itemId, newName) {
+        return this._rename(disk, itemId, checkNewName(newName));
+    }
+
+    async _rename(disk, itemId, name) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(itemId);
         const adapter = this.adapters[disk];
         if (!adapter || typeof adapter.rename !== 'function') {
             throw new Error('Rename is not supported for this provider');
         }
-        return await adapter.rename(itemId, newName);
+        return await adapter.rename(itemId, name);
+    }
+
+    // A distributed file is renamed by giving every copy of its manifest the new name; the tag
+    // stays and nothing is uploaded (the name the user sees is the manifest's file name, CL-058).
+    // The clicked copy goes first: if it fails, nothing was renamed. A copy that cannot be
+    // renamed is reported in warnings and keeps working under its old name; renaming again
+    // brings it in line, and delete finds copies by their tag whatever their name.
+    async renameDistributed(disk, manifestFileId, newName) {
+        const name = checkNewName(newName);
+        const manifest = await this.loadManifestByFileId(disk, manifestFileId);
+        if (!manifest.objectId) {
+            throw Object.assign(new Error('MANIFEST_WITHOUT_ID: this distributed file has no objectId, so its copies on other disks cannot be found; it was not renamed.'), { code: 'MANIFEST_WITHOUT_ID' });
+        }
+        const target = names.manifestName(name, manifest.objectId);
+        const { copies, warnings } = await this._manifestCopies(disk, manifestFileId, manifest);
+
+        await this._rename(disk, manifestFileId, target);
+        let renamed = 1;
+        for (const c of copies) {
+            try {
+                if (c.name !== target) await this._rename(c.diskId, c.fileId, target);
+                renamed++;
+            } catch (e) {
+                warnings.push(`${c.diskId}/${c.fileId}: this copy keeps its old name: ${errMessage(e)}`);
+            }
+        }
+        if (warnings.length) console.warn('[vfs] renameDistributed warnings:', warnings);
+        return { ok: true, name, renamed, warnings };
     }
 
     async providerStatus(providerId) {
@@ -364,12 +396,6 @@ class VirtualFS {
         const res = await this.listFiles(disk, 'root', { pageSize: 200 });
         const items = (res && res.items) ? res.items : [];
         return items.filter(it => (it.type === 'file') && names.isManifestName(it.name));
-    }
-
-    async readJsonFile(disk, fileId) {
-        const dl = await this.download(disk, fileId);
-        const buf = Buffer.from(dl.base64, 'base64');
-        return JSON.parse(buf.toString('utf8'));
     }
 
     async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, replicationFactor }) {
@@ -642,12 +668,47 @@ class VirtualFS {
         }
     }
 
+    // displayName: the name the user sees, from the manifest's file name. `filename` inside is
+    // the name at upload; a rename does not touch the contents (CL-058).
     async loadManifestByFileId(disk, fileId) {
-        const json = await this.readJsonFile(disk, fileId);
+        const dl = await this.download(disk, fileId);
+        const json = JSON.parse(Buffer.from(dl.base64, 'base64').toString('utf8'));
         if (!json || json.schema !== 'cloudly.distributed.v1') {
             throw new Error('NOT_A_CLOUDLY_MANIFEST');
         }
+        json.displayName = names.isManifestName(dl.name) ? names.displayNameFromManifestName(dl.name) : json.filename;
         return json;
+    }
+
+    // The other copies of a distributed file's manifest, in the root of every disk: manifests
+    // with the same objectId whose name carries the file's tag (any name: a rename may have
+    // reached only some copies) or, in the scheme from before CL-005, the same name.
+    // -> { copies: [{ diskId, fileId, name }], warnings }
+    async _manifestCopies(disk, manifestFileId, manifest) {
+        const tag = names.objectTag(manifest.objectId);
+        const legacyNames = new Set([manifest.filename, manifest.displayName].filter(Boolean).map(names.legacyManifestName));
+        const copies = [];
+        const warnings = [];
+        for (const d of this.listDisks().map(x => x.id)) {
+            let items;
+            try {
+                items = await this._listAllChildren(d, 'root');
+            } catch (e) {
+                warnings.push(`${d}: could not list root to find manifest copies: ${errMessage(e)}`);
+                continue;
+            }
+            for (const it of items) {
+                if (!it || it.type !== 'file' || (d === disk && it.id === manifestFileId)) continue;
+                if (names.manifestTagOf(it.name) !== tag && !legacyNames.has(it.name)) continue;
+                try {
+                    const other = await this.loadManifestByFileId(d, it.id);
+                    if (other.objectId === manifest.objectId) copies.push({ diskId: d, fileId: it.id, name: it.name });
+                } catch (e) {
+                    warnings.push(`${d}/${it.id}: kept, could not verify it: ${errMessage(e)}`);
+                }
+            }
+        }
+        return { copies, warnings };
     }
 
     async reconstructDistributedToFile(manifest, outPath, { onChunk, isCanceled } = {}) {
@@ -807,33 +868,12 @@ class VirtualFS {
 
         const warnings = [];
         const manifestTargets = [{ diskId: disk, fileId: manifestFileId }];
-        const copyNames = new Set(names.manifestNameCandidates(manifest.filename, objectId));
-
-        for (const d of this.listDisks().map(x => x.id)) {
-            let items;
-            try {
-                items = await this._listAllChildren(d, 'root');
-            } catch (e) {
-                warnings.push(`${d}: could not list root to find manifest copies: ${errMessage(e)}`);
-                continue;
-            }
-
-            for (const it of items) {
-                if (!it || it.type !== 'file' || !copyNames.has(it.name)) continue;
-                if (d === disk && it.id === manifestFileId) continue;
-                if (!objectId) {
-                    warnings.push(`${d}/${it.id}: kept, the manifest has no objectId to compare`);
-                    continue;
-                }
-                try {
-                    const other = await this.loadManifestByFileId(d, it.id);
-                    if (other.objectId === objectId) {
-                        manifestTargets.push({ diskId: d, fileId: it.id });
-                    }
-                } catch (e) {
-                    warnings.push(`${d}/${it.id}: kept, could not verify it: ${errMessage(e)}`);
-                }
-            }
+        if (objectId) {
+            const found = await this._manifestCopies(disk, manifestFileId, manifest);
+            manifestTargets.push(...found.copies.map(c => ({ diskId: c.diskId, fileId: c.fileId })));
+            warnings.push(...found.warnings);
+        } else {
+            warnings.push(`${disk}/${manifestFileId}: the manifest has no objectId, so copies on other disks cannot be told apart from other files; they were kept`);
         }
 
         const partResults = await mapWithConcurrency(partTargets, 4, t => this.deleteFile(t.diskId, t.fileId));
@@ -1221,6 +1261,17 @@ function pathJoin(a, b) {
     const left = (a || '').replace(/[\\/]+$/g, '');
     const right = (b || '').replace(/^[\\/]+/g, '');
     return left ? `${left}/${right}` : right;
+}
+
+// A new name must not look like one of Cloudly's own objects: a file named like a manifest or
+// a part would be hidden, or shown as a broken distributed file (CL-058).
+function checkNewName(newName) {
+    const name = String(newName || '').trim();
+    if (!name) throw new Error('New name is required');
+    if (names.isInternalName(name)) {
+        throw Object.assign(new Error(`NAME_RESERVED: names like "${name}" are used for the parts and manifests of distributed files`), { code: 'NAME_RESERVED' });
+    }
+    return name;
 }
 
 module.exports = { VirtualFS };

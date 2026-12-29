@@ -510,7 +510,7 @@ ipc.handle('download-distributed-saveas', { disk: f.diskId, manifestFileId: f.it
 
     try {
         const manifest = await vfs.loadManifestByFileId(disk, manifestFileId);
-        const defaultName = safeFilename(suggestedName || manifest.filename || 'file');
+        const defaultName = safeFilename(suggestedName || manifest.displayName || 'file');
         const defaultPath = path.join(app.getPath('downloads'), defaultName);
 
         const res = await dialog.showSaveDialog(win, {
@@ -825,6 +825,10 @@ ipc.handle('start-file-drag', { token: f.hex(32) }, async (event, { token }) => 
 
 ipc.handle('rename-item', { disk: f.diskId, itemId: f.itemId, newName: f.text(MAX_NAME, { nonEmpty: true }) }, async (_, { disk, itemId, newName }) => {
     return await vfs.rename(disk, itemId, newName);
+});
+
+ipc.handle('rename-distributed', { disk: f.diskId, manifestFileId: f.itemId, newName: f.text(MAX_NAME, { nonEmpty: true }) }, async (_, { disk, manifestFileId, newName }) => {
+    return await vfs.renameDistributed(disk, manifestFileId, newName);
 });
 
 ipc.handle('get-providers', null, () => vfs.getProviders());
@@ -1250,7 +1254,7 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
 
     try {
         const manifest = await vfs.loadManifestByFileId(disk, manifestFileId);
-        const name = safeFilename(manifest.filename || 'file');
+        const name = safeFilename(manifest.displayName || 'file');
         tmpPath = uniqueTempPath(name);
 
         const total = typeof manifest.size === 'number' ? manifest.size : undefined;

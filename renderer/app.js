@@ -706,9 +706,13 @@ document.addEventListener('DOMContentLoaded', () => {
 
             try {
                 setStatus(t('renaming'));
-                await window.api.renameItem(disk, item.id, trimmed);
+                // a distributed file is all its manifest copies (CL-058)
+                const res = item.isDistributed
+                    ? await window.api.renameDistributed(disk, item.id, trimmed)
+                    : await window.api.renameItem(disk, item.id, trimmed);
                 await loadFolder();
                 setStatus(t('ready'));
+                if (item.isDistributed && res && res.warnings && res.warnings.length) iAlert(t('renamePartly'));
             } catch (e) {
                 console.error(e);
                 setStatus(t('error'));
