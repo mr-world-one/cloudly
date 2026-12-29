@@ -64,6 +64,25 @@ function withRetry(fn) {
     }
 }
 
+// Writes a small file whole or not at all: temp file, fsync, rename over the old one.
+function writeFileAtomicSync(filePath, body) {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.tmp`;
+    try {
+        const fd = fs.openSync(tmp, 'w');
+        try {
+            fs.writeFileSync(fd, body, 'utf8'); // loops until every byte is written
+            fs.fsyncSync(fd);
+        } finally {
+            fs.closeSync(fd);
+        }
+        withRetry(() => fs.renameSync(tmp, filePath));
+    } catch (e) {
+        try { fs.unlinkSync(tmp); } catch { /* already gone */ }
+        throw e;
+    }
+}
+
 class DiskStore {
     constructor(filePath) {
         if (!filePath) throw new Error('DiskStore needs a file path');
@@ -116,23 +135,8 @@ class DiskStore {
             counters,
             disks: disks.map(d => ({ id: d.id, provider: d.provider }))
         }, null, 2);
-
-        fs.mkdirSync(path.dirname(this.filePath), { recursive: true });
-        const tmp = `${this.filePath}.${process.pid}.tmp`;
-        try {
-            const fd = fs.openSync(tmp, 'w');
-            try {
-                fs.writeFileSync(fd, body, 'utf8'); // loops until every byte is written
-                fs.fsyncSync(fd);
-            } finally {
-                fs.closeSync(fd);
-            }
-            withRetry(() => fs.renameSync(tmp, this.filePath));
-        } catch (e) {
-            try { fs.unlinkSync(tmp); } catch { /* already gone */ }
-            throw e;
-        }
+        writeFileAtomicSync(this.filePath, body);
     }
 }
 
-module.exports = { DiskStore, parseDiskId };
+module.exports = { DiskStore, parseDiskId, writeFileAtomicSync };

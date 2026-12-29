@@ -28,6 +28,7 @@ dotenv.config();
 const tokenStore = new TokenStore(path.join(app.getPath('userData'), 'tokens'), safeStorage);
 const vfs = new VirtualFS({
     diskStorePath: path.join(app.getPath('userData'), 'disks.json'),
+    leftoverStorePath: path.join(app.getPath('userData'), 'leftovers.json'),
     tokenStore
 });
 
@@ -393,6 +394,8 @@ async function exitApp() {
     app.exit();
 }
 
+const LEFTOVER_CLEANUP_DELAY_MS = 5000;
+
 // Ensure single instance to avoid OAuth callback port conflicts and duplicated background services.
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -422,6 +425,9 @@ app.whenReady().then(async () => {
     // No OAuth server here: it runs only while a sign-in is pending (CL-010).
     createWindow();
     createTray();
+    // What distributed uploads that failed, or were cut off by a quit, left in the clouds
+    // (CL-085): removed in the background once the window has had its first lists.
+    setTimeout(() => { vfs.cleanUpLeftovers().catch(() => { /* logged inside */ }); }, LEFTOVER_CLEANUP_DELAY_MS);
 });
 
 ipc.handle('cancel-transfer', { jobId: f.hex(16) }, (_, { jobId }) => {

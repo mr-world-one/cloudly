@@ -70,8 +70,17 @@ function manifestTagOf(fileName) {
     return m ? m[1].toLowerCase() : null;
 }
 
+// A part, replica or manifest of the distributed file with this objectId, under any display
+// name: a rename keeps the tag. Legacy names carry no tag and never match.
+function isNameOfObject(fileName, objectId) {
+    const tag = objectTag(objectId);
+    const n = String(fileName || '');
+    return new RegExp(`\\.cloudly\\.part-\\d{5,}-${tag}(?:\\.replica)?$`).test(n) || manifestTagOf(n) === tag;
+}
+
 module.exports = {
     objectTag,
+    isNameOfObject,
     partName,
     replicaName,
     manifestName,

@@ -10,6 +10,7 @@ const { DiskStore, parseDiskId } = require('./disk-store.js');
 const { assertItemId } = require('./ids.js');
 const { uploadSizeMismatch } = require('./upload-request.js');
 const { partialPathFor, replaceWith } = require('./safe-save.js');
+const { LeftoverStore } = require('./leftover-store.js');
 
 // The largest part of a distributed file; parts have never been larger.
 const MAX_PART_BYTES = 32 * 1024 * 1024;
@@ -17,8 +18,9 @@ const MAX_PART_BYTES = 32 * 1024 * 1024;
 class VirtualFS {
     // diskStorePath: where the disk list is kept between launches (CL-006); without it the
     //   list lives in memory only. tokenStore: the TokenStore the disk adapters share; it is
-    //   also used to find disks whose account has a saved token.
-    constructor({ diskStorePath = null, tokenStore = null } = {}) {
+    //   also used to find disks whose account has a saved token. leftoverStorePath: where
+    //   unfinished distributed uploads are kept (CL-085); without it, in memory only.
+    constructor({ diskStorePath = null, tokenStore = null, leftoverStorePath = null } = {}) {
         this.providers = [
             { id: 'google', name: 'Google Drive' },
             { id: 'onedrive', name: 'OneDrive' }
@@ -33,6 +35,18 @@ class VirtualFS {
         // adapters are per-disk now: key is diskId (e.g. google-1), plus a fallback per provider
         // No prototype: a disk id such as '__proto__' or 'constructor' finds no adapter (CL-014).
         this.adapters = Object.create(null);
+
+        // What failed or abandoned distributed uploads left in the clouds (CL-085).
+        this.leftovers = new LeftoverStore(leftoverStorePath);
+        this._activeUploads = new Set(); // objectIds of the uploads running now
+        this._cleanupRun = null;
+        this._cleanupAgain = false;
+        this._cleanupTimer = null;
+        this.cleanupCallTimeoutMs = 15 * 1000; // one delete
+        this.cleanupListTimeoutMs = 2 * 60 * 1000; // one folder, all its pages
+        this.rollbackBudgetMs = 20 * 1000; // a failed upload reports its error after this at most (+ one delete)
+        this.leftoverSettleMs = 2 * 60 * 1000; // a request whose answer was lost may still make a file this long
+        this.leftoverRetryMs = 10 * 60 * 1000;
 
         this.tokenStore = tokenStore;
         this.diskStore = diskStorePath ? new DiskStore(diskStorePath) : null;
@@ -172,6 +186,8 @@ class VirtualFS {
         this._saveDisks(disks, this._counters);
         this.disks = disks;
         delete this.adapters[diskId];
+        const lost = this.leftovers.dropDisk(diskId);
+        if (lost.length) console.warn(`[vfs] ${diskId} was removed: what failed uploads left there (${lost.join(', ')}) can no longer be removed by Cloudly`);
         return index;
     }
 
@@ -557,6 +573,10 @@ class VirtualFS {
             return Math.max(0, a.remaining || 0);
         };
 
+        // Recorded before the first part goes up, so that what this upload leaves behind if it
+        // fails, or if Cloudly is closed in the middle, is found and removed later (CL-085).
+        this.leftovers.add({ objectId, name, failedAt: null, places: uploadPlaces(disks, targetDiskId, targetFolderId) });
+        this._activeUploads.add(objectId);
         try {
             let offset = 0;
             let idx = 0;
@@ -608,7 +628,7 @@ class VirtualFS {
                         signal,
                         conflictBehavior: 'fail'
                     });
-                    createdFiles.push({ diskId: diskA, fileId: upA.id });
+                    createdFiles.push({ diskId: diskA, fileId: upA.id, size: partSize });
 
                     const upB = await this.uploadStream(diskB, {
                         folderId: 'root',
@@ -619,7 +639,7 @@ class VirtualFS {
                         signal,
                         conflictBehavior: 'fail'
                     });
-                    createdFiles.push({ diskId: diskB, fileId: upB.id });
+                    createdFiles.push({ diskId: diskB, fileId: upB.id, size: partSize });
 
                     chunks.push({
                         idx,
@@ -645,7 +665,7 @@ class VirtualFS {
                         signal,
                         conflictBehavior: 'fail'
                     });
-                    createdFiles.push({ diskId: diskA, fileId: upA.id });
+                    createdFiles.push({ diskId: diskA, fileId: upA.id, size: partSize });
 
                     chunks.push({
                         idx,
@@ -710,11 +730,12 @@ class VirtualFS {
                     if (d === optionalDisk && e && (e.code === 'NOT_ENOUGH_SPACE' || e.code === 'NOT_CONNECTED')) continue;
                     throw e;
                 }
-                createdFiles.push({ diskId: d, fileId: up.id });
+                createdFiles.push({ diskId: d, fileId: up.id, size: manifestBody.length, manifest: true });
                 replicas.push({ diskId: d, manifestFileId: up.id });
             }
             // A cancel that came while the last manifest was being answered came too late: the
             // file is whole in the clouds and reported so, as for an upload to one disk (CL-060).
+            this.leftovers.remove(objectId);
 
             return {
                 ok: true,
@@ -724,10 +745,141 @@ class VirtualFS {
                 chunks
             };
         } catch (e) {
-            // Leftovers of this failed upload: erased, not put in the user's trash.
-            await Promise.allSettled(createdFiles.map(f => this.deleteFile(f.diskId, f.fileId, { permanent: true })));
+            await this._rollBackUpload(objectId, createdFiles);
             throw e;
+        } finally {
+            this._activeUploads.delete(objectId);
         }
+    }
+
+    // Erases what a failed upload made, not into the user's trash (CL-085): manifests first, so
+    // the clouds never show a file whose parts are gone, then the parts. Bounded, so the
+    // failure is reported soon also with no network: a few deletes at a time, the whole at most
+    // rollbackBudgetMs, and it stops once deletes keep failing. What is left is found by its
+    // name and removed later by cleanUpLeftovers, which this starts.
+    async _rollBackUpload(objectId, createdFiles) {
+        // Before anything is deleted: an upload that failed is removed whole later, also if
+        // Cloudly is closed during this.
+        this.leftovers.update(objectId, { failedAt: Date.now() });
+        const erase = this._eraser({ budgetMs: this.rollbackBudgetMs });
+        const parts = createdFiles.filter(f => !f.manifest);
+        let left = await erase(createdFiles.filter(f => f.manifest));
+        // A manifest still there shows the file: its parts stay, so the file it shows stays whole.
+        left = left.length ? left.concat(parts) : await erase(parts);
+        if (left.length) {
+            const bytes = left.reduce((sum, f) => sum + (f.size || 0), 0);
+            const first = left.find(f => f.error);
+            console.warn(`[vfs] a failed upload left ${left.length} of ${createdFiles.length} files (${bytes} bytes) in the clouds; they are removed later${first ? `. First error: ${errMessage(first.error)}` : ''}`);
+        }
+        // After the upload has ended (its finally), so the clean-up does not take it for a running one.
+        setTimeout(() => { this.cleanUpLeftovers().catch(() => { /* logged inside */ }); }, 0);
+    }
+
+    // Deletes cloud items a few at a time, each given cleanupCallTimeoutMs; an item already gone
+    // counts as deleted. Starts no new delete after budgetMs, or once ERASE_GIVE_UP deletes in a
+    // row have failed (no network). -> erase(items): the items not deleted, with their errors.
+    _eraser({ budgetMs = Infinity } = {}) {
+        const started = Date.now();
+        let failedInARow = 0;
+        return async (items) => {
+            const left = [];
+            await mapWithConcurrency(items, ERASE_CONCURRENCY, async (f) => {
+                if (failedInARow >= ERASE_GIVE_UP || Date.now() - started > budgetMs) {
+                    left.push(f);
+                    return;
+                }
+                try {
+                    await withDeadline(this.deleteFile(f.diskId, f.fileId, { permanent: true }), this.cleanupCallTimeoutMs, `deleting ${f.diskId}/${f.fileId}`);
+                    failedInARow = 0;
+                } catch (e) {
+                    if (isNotFoundError(e)) {
+                        failedInARow = 0;
+                        return;
+                    }
+                    failedInARow++;
+                    left.push({ ...f, error: e });
+                }
+            });
+            return left;
+        };
+    }
+
+    // Finds and removes what failed or abandoned distributed uploads left in the clouds
+    // (CL-085): the items whose name carries the upload's tag, in the places it wrote to. Runs at
+    // start-up, after each failed upload, and every leftoverRetryMs while something is left.
+    // One run at a time; a call during a run makes it go round once more.
+    cleanUpLeftovers() {
+        if (this._cleanupRun) {
+            this._cleanupAgain = true;
+            return this._cleanupRun;
+        }
+        this._cleanupRun = (async () => {
+            do {
+                this._cleanupAgain = false;
+                for (const u of this.leftovers.list()) {
+                    if (this._activeUploads.has(u.objectId)) continue;
+                    try {
+                        await this._cleanUpUpload(u);
+                    } catch (e) {
+                        console.warn(`[vfs] leftovers of ${u.name}: ${errMessage(e)}`);
+                    }
+                }
+            } while (this._cleanupAgain);
+        })().finally(() => {
+            this._cleanupRun = null;
+            this._scheduleCleanup();
+        });
+        return this._cleanupRun;
+    }
+
+    _scheduleCleanup() {
+        if (this._cleanupTimer || !this.leftovers.list().some(u => !this._activeUploads.has(u.objectId))) return;
+        this._cleanupTimer = setTimeout(() => {
+            this._cleanupTimer = null;
+            this.cleanUpLeftovers().catch(() => { /* logged inside */ });
+        }, this.leftoverRetryMs);
+        if (typeof this._cleanupTimer.unref === 'function') this._cleanupTimer.unref();
+    }
+
+    async _cleanUpUpload(u) {
+        // What is there now, per disk. A disk counts only if every place on it could be listed.
+        const found = new Map();
+        for (const diskId of new Set(u.places.map(p => p.diskId))) {
+            if (!this.adapters[diskId]) continue;
+            try {
+                const items = [];
+                for (const p of u.places.filter(x => x.diskId === diskId)) {
+                    items.push(...await withDeadline(this._listAllChildren(diskId, p.folderId), this.cleanupListTimeoutMs, `listing ${diskId}/${p.folderId}`));
+                }
+                found.set(diskId, items
+                    .filter(it => it && it.type === 'file' && names.isNameOfObject(it.name, u.objectId))
+                    .map(it => ({ diskId, fileId: it.id, size: it.size, manifest: names.isManifestName(it.name) })));
+            } catch (e) {
+                console.warn(`[vfs] leftovers of ${u.name}: ${diskId} could not be listed, it is tried again later: ${errMessage(e)}`);
+            }
+        }
+        const all = [...found.values()].flat();
+        if (u.failedAt === null && all.some(f => f.manifest)) {
+            // An upload that never ended, yet its manifest is there: it got that far before
+            // Cloudly was closed, or its success could not be saved here. The file is shown and
+            // whole: it stays.
+            this.leftovers.remove(u.objectId);
+            console.warn(`[vfs] ${u.name}: an upload that did not end left a whole file, which is kept`);
+            return;
+        }
+
+        const erase = this._eraser();
+        const parts = all.filter(f => !f.manifest);
+        let left = await erase(all.filter(f => f.manifest));
+        left = left.length ? left.concat(parts) : await erase(parts);
+        if (all.length) console.log(`[vfs] leftovers of ${u.name}: ${all.length - left.length} of ${all.length} removed`);
+
+        // A disk is done once it was listed and nothing found there is left. That counts only
+        // after leftoverSettleMs: a request whose answer was lost may still make a file.
+        if (u.failedAt !== null && Date.now() - u.failedAt < this.leftoverSettleMs) return;
+        const places = u.places.filter(p => !found.has(p.diskId) || left.some(f => f.diskId === p.diskId));
+        if (places.length === 0) this.leftovers.remove(u.objectId);
+        else if (places.length !== u.places.length) this.leftovers.update(u.objectId, { places });
     }
 
     // displayName: the name the user sees, from the manifest's file name. `filename` inside is
@@ -1281,6 +1433,27 @@ function uniqueTargets(targets) {
         if (!seen.has(k)) seen.set(k, t);
     }
     return [...seen.values()];
+}
+
+// Where a distributed upload writes (CL-085): parts and manifests in the root of its disks, and
+// the manifest of the target disk in the folder it was uploaded into.
+function uploadPlaces(disks, targetDiskId, targetFolderId) {
+    const places = [...new Set(disks)].map(diskId => ({ diskId, folderId: 'root' }));
+    if (targetFolderId !== 'root' && disks.includes(targetDiskId)) places.push({ diskId: targetDiskId, folderId: targetFolderId });
+    return places;
+}
+
+const ERASE_CONCURRENCY = 4;
+const ERASE_GIVE_UP = 4;
+
+// Waits for a request at most ms. The request itself goes on (deletes and lists take no
+// signal): it is only no longer waited for. Until CL-036 they have no timeout of their own.
+function withDeadline(promise, ms, what) {
+    let timer;
+    const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(Object.assign(new Error(`TIMEOUT: ${what} got no answer in ${Math.round(ms / 1000)} s`), { code: 'TIMEOUT' })), ms);
+    });
+    return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 // Runs fn over items with at most `limit` calls in flight (avoids provider rate limits).
