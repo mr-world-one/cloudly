@@ -5,13 +5,16 @@
 // crashed in the middle of an upload:
 //
 //   { "version": 1,
-//     "uploads": [{ "objectId": "…", "name": "movie.mkv", "failedAt": 1767000000000,
-//                   "places": [{ "diskId": "google-1", "folderId": "root" }, …] }] }
+//     "uploads": [{ "objectId": "…", "name": "movie.mkv", "failedAt": 1767000000000, "doneAt": null,
+//                   "places": [{ "diskId": "google-1", "folderId": "root" }, …],
+//                   "manifests": [{ "diskId": "google-1", "fileId": "…" }] }] }
 //
 // An upload is added before its first part goes up and taken out once it has succeeded or
-// everything it made is gone. failedAt is null while it runs, and stays null in the file of an
-// upload that never ended (Cloudly was closed). Losing this file costs only the clean-up,
-// never a user's file: a write that fails is logged, and the list goes on in memory.
+// everything it made is gone. failedAt is set when it fails; doneAt (with its manifest copies)
+// when it succeeded after failed tries, whose lost answers may have left copies (CL-081). Both
+// stay null in the file of an upload that never ended (Cloudly was closed). Losing this file
+// costs only the clean-up, never a user's file: a write that fails is logged, and the list goes
+// on in memory.
 
 const fs = require('fs');
 const path = require('path');
@@ -24,11 +27,21 @@ function validEntry(u) {
         && typeof u.objectId === 'string' && u.objectId.length > 0 && u.objectId.length <= 200
         && typeof u.name === 'string'
         && (u.failedAt === null || Number.isFinite(u.failedAt))
+        && (u.doneAt === undefined || u.doneAt === null || Number.isFinite(u.doneAt))
+        && (u.manifests === undefined || (Array.isArray(u.manifests) && u.manifests.length > 0
+            && u.manifests.every(m => m && typeof m.diskId === 'string' && typeof m.fileId === 'string' && m.diskId && m.fileId)))
         && Array.isArray(u.places) && u.places.length > 0
         && u.places.every(p => p && typeof p.diskId === 'string' && typeof p.folderId === 'string' && p.diskId && p.folderId);
 }
 
-const copy = (u) => ({ objectId: u.objectId, name: u.name, failedAt: u.failedAt, places: u.places.map(p => ({ diskId: p.diskId, folderId: p.folderId })) });
+const copy = (u) => ({
+    objectId: u.objectId,
+    name: u.name,
+    failedAt: u.failedAt,
+    doneAt: u.doneAt === undefined ? null : u.doneAt,
+    places: u.places.map(p => ({ diskId: p.diskId, folderId: p.folderId })),
+    ...(u.manifests ? { manifests: u.manifests.map(m => ({ diskId: m.diskId, fileId: m.fileId })) } : {})
+});
 
 class LeftoverStore {
     // Without a file path the list lives in memory only.

@@ -50,13 +50,13 @@ const dragCache = new Map();
 const jobs = new Map(); // jobId -> { canceled: boolean }
 
 // progress throttling per job
-const lastProgressAt = new Map(); // jobId -> ms
+const lastProgressAt = new Map(); // jobId -> { at: ms, label }
 const PROGRESS_MIN_INTERVAL_MS = 80;
 
 function newJob() {
     const id = crypto.randomBytes(8).toString('hex');
     jobs.set(id, { canceled: false });
-    lastProgressAt.set(id, 0);
+    lastProgressAt.set(id, { at: 0, label: null });
     return id;
 }
 
@@ -129,13 +129,13 @@ function finishJob(jobId) {
 function sendProgress(payload) {
     if (!win || win.isDestroyed()) return;
 
-    // throttle high-frequency byte progress
+    // throttle high-frequency byte progress; a new label (a part tried again, CL-081) always goes
     const jobId = payload && payload.jobId;
     if (jobId && payload && payload.done === false && typeof payload.transferred === 'number') {
         const now = Date.now();
-        const last = lastProgressAt.get(jobId) || 0;
-        if (now - last < PROGRESS_MIN_INTERVAL_MS) return;
-        lastProgressAt.set(jobId, now);
+        const last = lastProgressAt.get(jobId);
+        if (last && now - last.at < PROGRESS_MIN_INTERVAL_MS && last.label === payload.label) return;
+        lastProgressAt.set(jobId, { at: now, label: payload.label });
     }
 
     win.webContents.send('transfer-progress', payload);
@@ -1150,6 +1150,14 @@ ipc.handle('upload-file-dialog', {
             targetFolderId: folderId,
             fullDisks,
             replicationFactor,
+            // A part that did not go through is tried again (CL-081): the page says when.
+            onRetry: ({ waitMs }) => sendProgress({
+                jobId,
+                label: waitMs > 0 ? `I18N:transfer.retrying/${Math.ceil(waitMs / 1000)}/${name}` : `I18N:transfer.retryingNow/${name}`,
+                transferred: uploadedBytesLogical,
+                total: size,
+                done: false
+            }),
             createChunkStream: (start, end) => {
                 const chunkIdx = Math.floor(start / chunkSize);
                 const hash = crypto.createHash('sha256');

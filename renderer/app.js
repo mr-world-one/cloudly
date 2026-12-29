@@ -32,6 +32,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (key === 'transfer.saved') return t('saved') + ' ' + (parts.slice(1).join('/') || '');
         if (key === 'transfer.reconstructing') return t('reconstructing') + ' ' + (parts.slice(1).join('/') || '');
         if (key === 'transfer.reconstructingChunk') return t('reconstructingChunk', parts[1] || '', parts[2] || '');
+        if (key === 'transfer.retrying') return t('retryingIn', parts[1] || '', parts.slice(2).join('/') || '');
+        if (key === 'transfer.retryingNow') return t('retryingNow', parts.slice(1).join('/') || '');
         if (key === 'transfer.canceled') return t('canceled');
         if (key === 'transfer.error') return t('error');
 

@@ -164,6 +164,8 @@
             saved: 'Saved',
             reconstructing: 'Reconstructing',
             reconstructingChunk: 'Reconstructing {0} (chunk {1})',
+            retryingIn: 'A part of "{1}" did not get through to the cloud. Trying again in {0} s…',
+            retryingNow: 'Trying again to send a part of "{0}"…',
         },
         uk: {
             langToggle: 'ENG',
@@ -325,6 +327,8 @@
             saved: 'Збережено',
             reconstructing: 'Відновлення',
             reconstructingChunk: 'Відновлення {0} (частина {1})',
+            retryingIn: 'Частина «{1}» не дійшла до хмари. Ще одна спроба через {0} с…',
+            retryingNow: 'Ще одна спроба передати частину «{0}»…',
         }
     };
 

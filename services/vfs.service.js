@@ -47,6 +47,8 @@ class VirtualFS {
         this.rollbackBudgetMs = 20 * 1000; // a failed upload reports its error after this at most (+ one delete)
         this.leftoverSettleMs = 2 * 60 * 1000; // a request whose answer was lost may still make a file this long
         this.leftoverRetryMs = 10 * 60 * 1000;
+        // Pauses between the tries of a part or manifest copy that failed (CL-081): 5 tries.
+        this.partRetryDelaysMs = [2000, 10000, 30000, 60000];
 
         this.tokenStore = tokenStore;
         this.diskStore = diskStorePath ? new DiskStore(diskStorePath) : null;
@@ -455,7 +457,10 @@ class VirtualFS {
     // part whatever their quota says (CL-021). targetFolderId: the folder of targetDiskId the
     // user uploaded into; its manifest copy goes there, everything else into the roots (CL-020).
     // signal: cancels the upload, also of a part that is on its way (CL-060).
-    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, targetFolderId = 'root', replicationFactor, fullDisks = [], signal }) {
+    // onRetry({ part, waitMs, diskId }): a part (or, with part null, a manifest copy) failed and is
+    // tried again on diskId in waitMs; once more with waitMs 0 when that try starts after a pause
+    // (CL-081).
+    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, targetFolderId = 'root', replicationFactor, fullDisks = [], signal, onRetry }) {
         assertItemId(targetFolderId, 'folder id');
 
         const R = (typeof replicationFactor === 'number' && replicationFactor >= 1) ? Math.min(replicationFactor, 2) : 2;
@@ -573,6 +578,56 @@ class VirtualFS {
             return Math.max(0, a.remaining || 0);
         };
 
+        // Uploads body as itemName and, when that fails, tries again after a pause (CL-081): the
+        // part is in memory, so one lost connection no longer costs the whole file. nextDisk(e,
+        // disk, failsHere) names the disk for the next try, or null to give up. A try after a
+        // failed one replaces what that one may have made although its answer was lost: the name
+        // is this upload's own. (Google keeps both; the clean-up removes the one not used.)
+        let retried = false;
+        const putRetrying = async ({ diskId, folderId, itemName, body, mimeType, part, nextDisk }) => {
+            let disk = diskId;
+            let failsHere = 0;
+            for (let attempt = 0; ; attempt++) {
+                try {
+                    const up = await this.uploadStream(disk, {
+                        folderId, name: itemName, mimeType, size: body.length, stream: Readable.from(body), signal,
+                        conflictBehavior: attempt === 0 ? 'fail' : 'replace'
+                    });
+                    return { diskId: disk, up };
+                } catch (e) {
+                    // Not after Cancel, and not once the account behind the disk changed: the
+                    // upload must not go on with another account.
+                    if ((signal && signal.aborted) || (e && e.code === 'AUTH_CHANGED') || attempt >= this.partRetryDelaysMs.length) throw e;
+                    retried = true;
+                    const next = nextDisk(e, disk, ++failsHere);
+                    if (!next) throw e;
+                    // A disk that can take no more (isDiskOut) is left at once; any other failure waits.
+                    const waitMs = next !== disk && isDiskOut(e) ? 0 : this.partRetryDelaysMs[attempt];
+                    console.warn(`[vfs] ${itemName} could not be uploaded to ${disk} (${errMessage(e)}); trying again${next !== disk ? ` on ${next}` : ''} in ${waitMs} ms`);
+                    if (next !== disk) failsHere = 0;
+                    disk = next;
+                    if (typeof onRetry === 'function') onRetry({ part, waitMs, diskId: disk });
+                    await pause(waitMs, signal);
+                    if (waitMs > 0 && typeof onRetry === 'function') onRetry({ part, waitMs: 0, diskId: disk });
+                }
+            }
+        };
+        // Where a part goes after a failed try: the same disk again; another disk with room that
+        // does not hold its other copy once this one is full, not connected, or failed twice in a
+        // row; null when a full or unconnected disk has no stand-in.
+        const movePart = (e, disk, failsHere, bytes, others) => {
+            const out = isDiskOut(e);
+            if (out) getQuota(disk).remaining = 0;
+            if (!out && failsHere < 2) return disk;
+            const other = quotaEntries
+                .filter(q => q.diskId !== disk && !others.includes(q.diskId) && (q.remaining || 0) >= bytes)
+                .sort((a, b) => (b.remaining || 0) - (a.remaining || 0))[0];
+            if (!other) return out ? null : disk;
+            if (!out) getQuota(disk).remaining += bytes;
+            other.remaining -= bytes;
+            return other.diskId;
+        };
+
         // Recorded before the first part goes up, so that what this upload leaves behind if it
         // fails, or if Cloudly is closed in the middle, is found and removed later (CL-085).
         this.leftovers.add({ objectId, name, failedAt: null, places: uploadPlaces(disks, targetDiskId, targetFolderId) });
@@ -605,79 +660,31 @@ class VirtualFS {
                 const end = Math.min(size - 1, start + partSize - 1);
                 partSize = end - start + 1;
 
-                // Names are unique per object and uploaded with conflictBehavior 'fail': an
-                // existing item with the same name must never be overwritten (CL-005).
-                const partName = names.partName(name, objectId, idx);
-
                 if (signal && signal.aborted) throw signal.reason;
                 const buf = await streamToBuffer(createChunkStream(start, end), partSize);
                 const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 
-                if (R === 2) {
-                    // Replicated mode: upload to 2 disks
-                    const [diskA, diskB] = (planMode === 'manual')
-                        ? pickTwoDisksManual(partSize)
-                        : pickTwoDisksAuto(partSize);
-
-                    const upA = await this.uploadStream(diskA, {
+                // R=2: two copies on two disks; R=1: one copy.
+                const picked = (R === 2)
+                    ? (planMode === 'manual' ? pickTwoDisksManual(partSize) : pickTwoDisksAuto(partSize))
+                    : pickOneDiskAuto(partSize);
+                const replicas = [];
+                for (let copy = 0; copy < picked.length; copy++) {
+                    // Names are unique per object (CL-005); the two copies are never on one disk.
+                    const others = [...replicas.map(r => r.diskId), ...picked.slice(copy + 1)];
+                    const placed = await putRetrying({
+                        diskId: picked[copy],
                         folderId: 'root',
-                        name: partName,
+                        itemName: copy === 0 ? names.partName(name, objectId, idx) : names.replicaName(name, objectId, idx),
+                        body: buf,
                         mimeType: 'application/octet-stream',
-                        size: partSize,
-                        stream: Readable.from(buf),
-                        signal,
-                        conflictBehavior: 'fail'
+                        part: idx + 1,
+                        nextDisk: (e, disk, failsHere) => movePart(e, disk, failsHere, partSize, others)
                     });
-                    createdFiles.push({ diskId: diskA, fileId: upA.id, size: partSize });
-
-                    const upB = await this.uploadStream(diskB, {
-                        folderId: 'root',
-                        name: names.replicaName(name, objectId, idx),
-                        mimeType: 'application/octet-stream',
-                        size: partSize,
-                        stream: Readable.from(buf),
-                        signal,
-                        conflictBehavior: 'fail'
-                    });
-                    createdFiles.push({ diskId: diskB, fileId: upB.id, size: partSize });
-
-                    chunks.push({
-                        idx,
-                        start,
-                        end,
-                        size: partSize,
-                        sha256,
-                        replicas: [
-                            { diskId: diskA, providerFileId: upA.id, name: upA.name },
-                            { diskId: diskB, providerFileId: upB.id, name: upB.name }
-                        ]
-                    });
-                } else {
-                    // No-replica mode (R=1): upload to 1 disk only
-                    const [diskA] = pickOneDiskAuto(partSize);
-
-                    const upA = await this.uploadStream(diskA, {
-                        folderId: 'root',
-                        name: partName,
-                        mimeType: 'application/octet-stream',
-                        size: partSize,
-                        stream: Readable.from(buf),
-                        signal,
-                        conflictBehavior: 'fail'
-                    });
-                    createdFiles.push({ diskId: diskA, fileId: upA.id, size: partSize });
-
-                    chunks.push({
-                        idx,
-                        start,
-                        end,
-                        size: partSize,
-                        sha256,
-                        replicas: [
-                            { diskId: diskA, providerFileId: upA.id, name: upA.name }
-                        ]
-                    });
+                    createdFiles.push({ diskId: placed.diskId, fileId: placed.up.id, size: partSize });
+                    replicas.push({ diskId: placed.diskId, providerFileId: placed.up.id, name: placed.up.name });
                 }
+                chunks.push({ idx, start, end, size: partSize, sha256, replicas });
 
                 offset = end + 1;
                 idx++;
@@ -717,17 +724,18 @@ class VirtualFS {
             for (const d of [...usedDiskIds]) {
                 let up;
                 try {
-                    up = await this.uploadStream(d, {
+                    // A manifest copy is what shows the file on its disk: it is tried there only.
+                    ({ up } = await putRetrying({
+                        diskId: d,
                         folderId: d === targetDiskId ? targetFolderId : 'root',
-                        name: manifestName,
+                        itemName: manifestName,
+                        body: manifestBody,
                         mimeType: 'application/json',
-                        size: manifestBody.length,
-                        stream: Readable.from(manifestBody),
-                        signal,
-                        conflictBehavior: 'fail'
-                    });
+                        part: null,
+                        nextDisk: (e, disk) => (isDiskOut(e) ? null : disk)
+                    }));
                 } catch (e) {
-                    if (d === optionalDisk && e && (e.code === 'NOT_ENOUGH_SPACE' || e.code === 'NOT_CONNECTED')) continue;
+                    if (d === optionalDisk && isDiskOut(e)) continue;
                     throw e;
                 }
                 createdFiles.push({ diskId: d, fileId: up.id, size: manifestBody.length, manifest: true });
@@ -735,7 +743,14 @@ class VirtualFS {
             }
             // A cancel that came while the last manifest was being answered came too late: the
             // file is whole in the clouds and reported so, as for an upload to one disk (CL-060).
-            this.leftovers.remove(objectId);
+            if (retried) {
+                // A try whose answer was lost may have left a copy that the manifest does not use
+                // (CL-081): looked for, and removed, by the clean-up.
+                this.leftovers.update(objectId, { doneAt: Date.now(), manifests: replicas.map(r => ({ diskId: r.diskId, fileId: r.manifestFileId })) });
+                setTimeout(() => { this.cleanUpLeftovers().catch(() => { /* logged inside */ }); }, 0);
+            } else {
+                this.leftovers.remove(objectId);
+            }
 
             return {
                 ok: true,
@@ -832,6 +847,26 @@ class VirtualFS {
         return this._cleanupRun;
     }
 
+    // The parts a finished file uses, read from a copy of its manifest: a Set of 'diskId|fileId'.
+    // GONE: there is no such file (never finished, or deleted since); null: cannot tell now. An
+    // upload that succeeded knows its manifest copies; for one that never ended they are the ones
+    // found, and none found means it never got that far, if every place could be listed.
+    async _partsInUse(u, found, allListed) {
+        const copies = u.manifests || found.filter(f => f.manifest);
+        if (copies.length === 0) return allListed ? GONE : null;
+        let gone = 0;
+        for (const c of copies) {
+            try {
+                const m = await withDeadline(this.loadManifestByFileId(c.diskId, c.fileId), this.cleanupListTimeoutMs, `reading ${c.diskId}/${c.fileId}`);
+                if (m.objectId !== u.objectId || !Array.isArray(m.chunks)) continue;
+                return new Set(m.chunks.flatMap(ch => (ch && Array.isArray(ch.replicas) ? ch.replicas : []).map(r => `${r.diskId}|${r.providerFileId}`)));
+            } catch (e) {
+                if (isNotFoundError(e)) gone++;
+            }
+        }
+        return u.manifests && gone === copies.length ? GONE : null;
+    }
+
     _scheduleCleanup() {
         if (this._cleanupTimer || !this.leftovers.list().some(u => !this._activeUploads.has(u.objectId))) return;
         this._cleanupTimer = setTimeout(() => {
@@ -843,40 +878,60 @@ class VirtualFS {
 
     async _cleanUpUpload(u) {
         // What is there now, per disk. A disk counts only if every place on it could be listed.
+        const diskIds = [...new Set(u.places.map(p => p.diskId))];
         const found = new Map();
-        for (const diskId of new Set(u.places.map(p => p.diskId))) {
+        for (const diskId of diskIds) {
             if (!this.adapters[diskId]) continue;
             try {
                 const items = [];
                 for (const p of u.places.filter(x => x.diskId === diskId)) {
-                    items.push(...await withDeadline(this._listAllChildren(diskId, p.folderId), this.cleanupListTimeoutMs, `listing ${diskId}/${p.folderId}`));
+                    const listed = await withDeadline(this._listAllChildren(diskId, p.folderId), this.cleanupListTimeoutMs, `listing ${diskId}/${p.folderId}`);
+                    for (const it of listed) {
+                        if (!it || it.type !== 'file' || !names.isNameOfObject(it.name, u.objectId)) continue;
+                        items.push({ diskId, folderId: p.folderId, fileId: it.id, size: it.size, manifest: names.isManifestName(it.name) });
+                    }
                 }
-                found.set(diskId, items
-                    .filter(it => it && it.type === 'file' && names.isNameOfObject(it.name, u.objectId))
-                    .map(it => ({ diskId, fileId: it.id, size: it.size, manifest: names.isManifestName(it.name) })));
+                found.set(diskId, items);
             } catch (e) {
                 console.warn(`[vfs] leftovers of ${u.name}: ${diskId} could not be listed, it is tried again later: ${errMessage(e)}`);
             }
         }
         const all = [...found.values()].flat();
-        if (u.failedAt === null && all.some(f => f.manifest)) {
-            // An upload that never ended, yet its manifest is there: it got that far before
-            // Cloudly was closed, or its success could not be saved here. The file is shown and
-            // whole: it stays.
-            this.leftovers.remove(u.objectId);
-            console.warn(`[vfs] ${u.name}: an upload that did not end left a whole file, which is kept`);
-            return;
+
+        // A failed upload goes whole. One that succeeded, or never ended (Cloudly was closed),
+        // keeps what its manifest uses: what goes is copies left by tries whose answer was lost
+        // (CL-081). With no manifest the file was never finished, or was deleted since: all goes.
+        let doomed = all;
+        if (u.failedAt === null) {
+            const used = await this._partsInUse(u, all, found.size === diskIds.length);
+            if (used === null) return; // decided later: its manifest could not be read now
+            if (used !== GONE) {
+                const shown = new Set();
+                doomed = all.filter(f => {
+                    if (!f.manifest) return !used.has(`${f.diskId}|${f.fileId}`);
+                    if (u.manifests) return !u.manifests.some(m => m.diskId === f.diskId && m.fileId === f.fileId);
+                    // never ended: one copy per place shows the file, others are copies of lost tries
+                    const where = `${f.diskId}|${f.folderId}`;
+                    if (!shown.has(where)) {
+                        shown.add(where);
+                        return false;
+                    }
+                    return true;
+                });
+            }
         }
 
         const erase = this._eraser();
-        const parts = all.filter(f => !f.manifest);
-        let left = await erase(all.filter(f => f.manifest));
+        const parts = doomed.filter(f => !f.manifest);
+        let left = await erase(doomed.filter(f => f.manifest));
         left = left.length ? left.concat(parts) : await erase(parts);
-        if (all.length) console.log(`[vfs] leftovers of ${u.name}: ${all.length - left.length} of ${all.length} removed`);
+        if (doomed.length) console.log(`[vfs] leftovers of ${u.name}: ${doomed.length - left.length} of ${doomed.length} removed`);
 
         // A disk is done once it was listed and nothing found there is left. That counts only
-        // after leftoverSettleMs: a request whose answer was lost may still make a file.
-        if (u.failedAt !== null && Date.now() - u.failedAt < this.leftoverSettleMs) return;
+        // leftoverSettleMs after the upload ended: a request whose answer was lost may still make
+        // a file. (One that never ended did so in an earlier run.)
+        const endedAt = u.failedAt !== null ? u.failedAt : u.doneAt;
+        if (endedAt !== null && Date.now() - endedAt < this.leftoverSettleMs) return;
         const places = u.places.filter(p => !found.has(p.diskId) || left.some(f => f.diskId === p.diskId));
         if (places.length === 0) this.leftovers.remove(u.objectId);
         else if (places.length !== u.places.length) this.leftovers.update(u.objectId, { places });
@@ -1445,6 +1500,29 @@ function uploadPlaces(disks, targetDiskId, targetFolderId) {
 
 const ERASE_CONCURRENCY = 4;
 const ERASE_GIVE_UP = 4;
+const GONE = Symbol('gone');
+
+// A disk an upload can no longer use for its parts: full, not connected, refusing writes, or
+// no longer added.
+function isDiskOut(e) {
+    return !!e && (['NOT_ENOUGH_SPACE', 'NOT_CONNECTED', 'INSUFFICIENT_PERMISSIONS'].includes(e.code) || /^Upload is not supported for this provider/.test(errMessage(e)));
+}
+
+// Waits ms, or until the signal aborts: then throws its reason.
+function pause(ms, signal) {
+    return new Promise((resolve, reject) => {
+        if (signal && signal.aborted) return reject(signal.reason);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+        };
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
 
 // Waits for a request at most ms. The request itself goes on (deletes and lists take no
 // signal): it is only no longer waited for. Until CL-036 they have no timeout of their own.
