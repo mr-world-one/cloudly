@@ -930,8 +930,9 @@ ipc.handle('disconnect', { providerId: f.diskId }, async (_, { providerId }) => 
 // upload: the page gets a token for it, never its path, and the second step names the file
 // by that token (CL-014). token -> { filePath, disk, folderId, refused, expiresAt }; each
 // token works once, for the same disk and folder. refused: the cloud of `disk` has just
-// refused this file for lack of space (CL-021).
-const UPLOAD_PICK_TTL_MS = 30 * 60 * 1000;
+// refused this file for lack of space (CL-021). A day: after a drop the offers are confirmed
+// one by one, each after the distributed upload before it, which can take hours (CL-019).
+const UPLOAD_PICK_TTL_MS = 24 * 60 * 60 * 1000;
 const uploadPicks = new Map();
 
 function rememberUploadPick(filePath, disk, folderId, refused) {
@@ -1319,123 +1320,113 @@ function uiText(key) {
     return String(key || '');
 }
 
-async function ensureRemoteFolder(diskId, parentFolderId, folderName) {
-    const adapter = vfs.adapters && vfs.adapters[diskId];
-    if (!adapter) throw new Error(`No adapter for disk ${diskId}`);
+// === Files and folders dropped onto the window (CL-019) ===
+// The paths come from webUtils in the preload, so they are only what the user really dropped
+// (CL-013). Files go into folderId one by one; a folder becomes a new folder there, with its
+// contents (links inside it are skipped: they can loop). A file that does not fit on the disk
+// is not uploaded here: it comes back as an offer to distribute it, which the page confirms
+// as one from the upload dialog (CL-021). A file that fails does not stop the others.
+const MAX_DROPPED = 1000;
 
-    // Prefer adapter API if provided
-    if (typeof adapter.createFolder === 'function') {
-        const res = await adapter.createFolder(parentFolderId || 'root', folderName);
-        return res && res.id ? res.id : res;
-    }
-
-    // Fallback: some adapters may expose mkdir
-    if (typeof adapter.mkdir === 'function') {
-        const res = await adapter.mkdir(parentFolderId || 'root', folderName);
-        return res && res.id ? res.id : res;
-    }
-
-    throw new Error('Provider does not support folder creation');
+// A system error names the local path in its message; the page gets only its code.
+function dropErrorText(e) {
+    return e && e.syscall && e.code ? e.code : String((e && e.message) || e);
 }
 
-async function uploadLocalEntry({ disk, parentFolderId, localPath, jobId, prefixLabel }) {
-    const stat = fs.statSync(localPath);
-
+// batch: { disk, jobId, free, refused, uploaded, failed: [{ name, error }], offers }
+async function uploadDroppedEntry(batch, folderId, localPath, shownParent) {
+    const name = path.basename(localPath);
+    const shown = shownParent ? `${shownParent}/${name}` : name;
+    let stat;
+    try {
+        stat = shownParent ? fs.lstatSync(localPath) : fs.statSync(localPath);
+    } catch (e) {
+        batch.failed.push({ name: shown, error: dropErrorText(e) });
+        return;
+    }
+    if (stat.isSymbolicLink()) {
+        batch.failed.push({ name: shown, error: 'LINK_SKIPPED' });
+        return;
+    }
     if (stat.isDirectory()) {
-        const folderName = path.basename(localPath);
-        const remoteFolderId = await ensureRemoteFolder(disk, parentFolderId, folderName);
-
-        const entries = fs.readdirSync(localPath, { withFileTypes: true });
-        for (const ent of entries) {
-            const child = path.join(localPath, ent.name);
-            await uploadLocalEntry({ disk, parentFolderId: remoteFolderId, localPath: child, jobId, prefixLabel: prefixLabel ? `${prefixLabel}/${folderName}` : folderName });
+        let children, remoteId;
+        try {
+            children = fs.readdirSync(localPath); // an unreadable folder creates nothing
+            remoteId = (await vfs.createFolder(batch.disk, folderId, name)).id;
+        } catch (e) {
+            if (!isJobCanceled(batch.jobId)) batch.failed.push({ name: shown, error: dropErrorText(e) });
+            return;
+        }
+        for (const child of children) {
+            if (isJobCanceled(batch.jobId)) return;
+            await uploadDroppedEntry(batch, remoteId, path.join(localPath, child), shown);
         }
         return;
     }
-
-    if (!stat.isFile()) return;
+    if (!stat.isFile()) {
+        batch.failed.push({ name: shown, error: 'NOT_A_FILE' });
+        return;
+    }
 
     const size = stat.size;
-    const name = path.basename(localPath);
-    const mimeType = mime.lookup(name) || 'application/octet-stream';
-
-    let quota = null;
-    try { quota = await vfs.getDiskQuota(disk); } catch { quota = null; }
-    const canFit = quota && typeof quota.remaining === 'number' ? quota.remaining >= size : true;
-
-    const label = `${prefixLabel ? prefixLabel + ': ' : ''}Uploading ${name}`;
-    sendProgress({ jobId, label, transferred: 0, total: size, done: false });
-
-    if (canFit) {
-        await uploadLocalStream(disk, { filePath: localPath, folderId: parentFolderId || 'root', name, mimeType, size, jobId, label });
-
-        sendProgress({ jobId, label: `Uploaded ${name}`, transferred: size, total: size, done: false });
+    if (size > batch.free) {
+        batch.offers.push(await distributedOffer(batch.disk, folderId, localPath, name, size, batch.refused));
         return;
     }
-
-    // distributed fallback for big files
-    const allDisks = vfs.listDisks().map(d => d.id);
-    if (allDisks.length < 1) throw new Error('Need at least 1 disk for distributed upload');
-
-    // Determine replication factor based on available space
-    const dQuotas = await Promise.allSettled(allDisks.map(d => vfs.getDiskQuota(d)));
-    const dTotalFree = dQuotas.reduce((sum, r, i) => {
-        const rem = r.status === 'fulfilled' && typeof r.value.remaining === 'number' ? r.value.remaining : 0;
-        return sum + rem;
-    }, 0);
-    const autoR = (allDisks.length >= 2 && dTotalFree >= size * 2) ? 2 : 1;
-
-    let uploadedBytesLogical = 0;
-    const chunkSize = 32 * 1024 * 1024;
-    const totalChunks = Math.ceil(size / chunkSize);
-
-    const createChunkStream = (start, end) => fs.createReadStream(localPath, { start, end });
-
-    await vfs.uploadDistributed({
-        disks: allDisks,
-        name,
-        mimeType,
-        size,
-        replicationFactor: autoR,
-        createChunkStream: (start, end) => {
-            const chunkIdx = Math.floor(start / chunkSize);
-            const hash = crypto.createHash('sha256');
-
-            const prog = new Transform({
-                transform(chunk, _enc, cb) {
-                    const j = jobs.get(jobId);
-                    if (j && j.canceled) {
-                        cb(new Error('CANCELED'));
-                        return;
-                    }
-
-                    hash.update(chunk);
-                    uploadedBytesLogical += chunk.length;
-
-                    sendProgress({
-                        jobId,
-                        label: `${label} (chunk ${chunkIdx + 1}/${totalChunks})`,
-                        transferred: uploadedBytesLogical,
-                        total: size,
-                        done: false
-                    });
-
-                    cb(null, chunk);
-                },
-                flush(cb) {
-                    try { this._cloudlySha256 = hash.digest('hex'); } catch { /* ignore */ }
-                    cb();
-                }
-            });
-
-            const s = chainStreams(createChunkStream(start, end), prog);
-            s._cloudlySha256Stream = prog;
-            return s;
+    try {
+        await uploadLocalStream(batch.disk, {
+            filePath: localPath, folderId, name, mimeType: mime.lookup(name) || 'application/octet-stream',
+            size, jobId: batch.jobId, label: `I18N:transfer.uploading/${shown}`
+        });
+        batch.uploaded++;
+        batch.free -= size;
+    } catch (e) {
+        if (isJobCanceled(batch.jobId)) return;
+        if (e && e.code === 'NOT_ENOUGH_SPACE') {
+            // the cloud has less room than this file, whatever its quota says (CL-021)
+            batch.free = Math.min(batch.free, size - 1);
+            batch.refused = true;
+            batch.offers.push(await distributedOffer(batch.disk, folderId, localPath, name, size, true));
+            return;
         }
-    });
-
-    sendProgress({ jobId, label: `Uploaded ${name} (distributed)`, transferred: size, total: size, done: false });
+        batch.failed.push({ name: shown, error: dropErrorText(e) });
+    }
 }
+
+// -> { ok, uploaded, failed, offers, jobId }; { ok: false, canceled, uploaded, jobId };
+//    { ok, noPaths } when nothing dropped came from this computer (e.g. an image from a browser)
+ipc.handle('upload-local-paths', {
+    disk: f.diskId,
+    folderId: f.optional(f.itemId, 'root'),
+    filePaths: f.list(f.text(32767, { nonEmpty: true }), MAX_DROPPED)
+}, async (_, { disk, folderId, filePaths }) => {
+    if (!filePaths.every(p => path.isAbsolute(p))) {
+        throw Object.assign(new Error('IPC_BAD_INPUT: upload-local-paths.filePaths must be full paths'), { code: 'IPC_BAD_INPUT' });
+    }
+    if (filePaths.length === 0) return { ok: true, noPaths: true, uploaded: 0, failed: [], offers: [], jobId: null };
+
+    const jobId = newJob();
+    try {
+        sendProgress({ jobId, label: `I18N:transfer.uploading/${path.basename(filePaths[0])}`, done: false });
+        const batch = { disk, jobId, free: await freeSpace(disk), refused: false, uploaded: 0, failed: [], offers: [] };
+        for (const p of new Set(filePaths)) {
+            if (isJobCanceled(jobId)) break;
+            await uploadDroppedEntry(batch, folderId, p, '');
+        }
+        const { uploaded, failed, offers } = batch;
+        if (isJobCanceled(jobId)) {
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
+            return { ok: false, canceled: true, uploaded, jobId };
+        }
+        sendProgress({ jobId, label: `I18N:transfer.uploadedFiles/${uploaded}`, transferred: 1, total: 1, done: true });
+        return { ok: true, uploaded, failed, offers, jobId };
+    } catch (e) {
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
+        throw e;
+    } finally {
+        finishJob(jobId);
+    }
+});
 
 // === Disk aliases (persisted in userData) ===
 const diskAliasesPath = path.join(app.getPath('userData'), 'disk-aliases.json');

@@ -102,7 +102,13 @@ const f = {
         return check(v, name);
     },
     // A nested object with its own fields; fields it does not declare are dropped.
-    object: (schema) => (v, name) => checkObject(schema, v, name)
+    object: (schema) => (v, name) => checkObject(schema, v, name),
+    // An array of at most `max` values, each one checked.
+    list: (check, max) => (v, name) => {
+        if (!Array.isArray(v)) throw bad(name, 'is not a list');
+        if (v.length > max) throw bad(name, `has more than ${max} items`);
+        return v.map((x, i) => check(x, `${name}[${i}]`));
+    }
 };
 
 function isPlainObject(v) {

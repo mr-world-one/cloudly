@@ -391,6 +391,20 @@ class VirtualFS {
         return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior });
     }
 
+    // A new folder in parentId. If the name is taken, OneDrive picks a free one and Google
+    // keeps both. -> { id, name, ... }
+    async createFolder(disk, parentId, name) {
+        if (!disk) throw new Error('Missing disk');
+        assertItemId(parentId, 'folder id');
+        const adapter = this.adapters[disk];
+        if (!adapter || typeof adapter.createFolder !== 'function') {
+            throw new Error('Creating folders is not supported for this provider');
+        }
+        const res = await adapter.createFolder(parentId, name);
+        assertItemId(res && res.id, 'new folder id');
+        return res;
+    }
+
     // Moves the item to the trash of its cloud, where the user can restore it (CL-008).
     // permanent: true erases it for good where the provider can (Google); use it only for
     // Cloudly's own leftovers that the user never saw, e.g. the parts of a failed upload.

@@ -26,6 +26,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (key === 'transfer.uploadingDistributed') return t('uploadingDistributed') + ' ' + (parts.slice(1).join('/') || '');
         if (key === 'transfer.uploaded') return t('uploaded') + ' ' + (parts.slice(1).join('/') || '');
         if (key === 'transfer.uploadedDistributed') return t('uploadedDistributed') + ' ' + (parts.slice(1).join('/') || '');
+        if (key === 'transfer.uploadedFiles') return t('uploadedFiles', parts[1] || '0');
         if (key === 'transfer.zipping') return t('zipping') + ' ' + (parts.slice(1).join('/') || '');
         if (key === 'transfer.adding') return t('adding') + ' ' + (parts.slice(1).join('/') || '');
         if (key === 'transfer.saved') return t('saved') + ' ' + (parts.slice(1).join('/') || '');
@@ -1562,6 +1563,52 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const btnUpload = document.getElementById('btn-upload');
 
+    // Asks how to upload a file that does not fit on its disk, and uploads it so (CL-021).
+    // offer: an answer with needsConfirm, from the Upload button or from a drop (CL-019).
+    // -> the answer of the upload, or null if nothing was uploaded.
+    async function uploadDistributedOffer(diskId, offer) {
+        const canR1 = !!offer.canR1;
+        const canR2 = !!offer.canR2;
+        const note = unavailableNote(offer.unavailable); // why an option may be missing (CL-074)
+        const about = offer.name ? `${offer.name}\n\n` : ''; // after a drop, several files may ask in turn
+
+        if (!canR1 && !canR2) {
+            iAlert(about + t('notEnoughSpaceAnywhere') + note);
+            setStatus(t('canceled'));
+            return null;
+        }
+
+        let chosenR = null;
+        if (canR1 && canR2) {
+            const choice = await promptChoice({
+                title: t('uploadingDistributed') || 'Upload distributed',
+                message: about + t('distributedUploadChoice'),
+                choices: [
+                    { value: '2', label: '2' },
+                    { value: '1', label: '1' }
+                ],
+                defaultValue: '2'
+            });
+            const parsed = choice ? parseInt(String(choice).trim(), 10) : NaN;
+            if (parsed === 1 || parsed === 2) chosenR = parsed;
+        } else if (canR2) {
+            if (iConfirm(about + t('notEnoughSpaceWithReplica') + note)) chosenR = 2;
+        } else if (iConfirm(about + t('notEnoughSpaceNoReplica') + note)) {
+            chosenR = 1;
+        }
+        if (!chosenR) {
+            setStatus(t('canceled'));
+            return null;
+        }
+
+        setStatus(t('uploadingDistributed'));
+        return await window.api.uploadFileDialog(diskId, offer.folderId, {
+            forceDistributed: true,
+            uploadToken: offer.uploadToken, // the file picked or dropped (CL-014)
+            replicationFactor: chosenR
+        });
+    }
+
     // Uploads a file the user picks into folderId of the disk (CL-020).
     async function doUploadToDisk(targetDiskId, folderId) {
         if (!targetDiskId || targetDiskId === ALL_DRIVES_ID) {
@@ -1575,60 +1622,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (res && res.ok && res.mode === 'distributed' && res.needsConfirm) {
                 hideOverlay(); // the cloud may have refused the file mid-upload (CL-021)
-                // Determine which replication options are available
-                const canR1 = !!res.canR1;
-                const canR2 = !!res.canR2;
-                const note = unavailableNote(res.unavailable); // why an option may be missing (CL-074)
-
-                if (!canR1 && !canR2) {
-                    iAlert(t('notEnoughSpaceAnywhere') + note);
-                    setStatus(t('canceled'));
-                    return;
-                }
-
-                let chosenR = null;
-
-                if (canR2 && canR1) {
-                    // Both options available — let user choose
-                    const msg = t('distributedUploadChoice');
-                    const choice = await promptChoice({
-                        title: t('uploadingDistributed') || 'Upload distributed',
-                        message: msg,
-                        choices: [
-                            { value: '2', label: '2' },
-                            { value: '1', label: '1' }
-                        ],
-                        defaultValue: canR2 ? '2' : '1'
-                    });
-                    
-                    if (choice === null || choice === undefined || choice.trim() === '') {
-                        setStatus(t('canceled'));
-                        return;
-                    }
-                    const parsed = parseInt(choice.trim(), 10);
-                    if (parsed === 1) chosenR = 1;
-                    else if (parsed === 2) chosenR = 2;
-                    else {
-                        setStatus(t('canceled'));
-                        return;
-                    }
-                } else if (canR2) {
-                    const ok = iConfirm(t('notEnoughSpaceWithReplica') + note);
-                    if (!ok) { setStatus(t('canceled')); return; }
-                    chosenR = 2;
-                } else {
-                    // Only R=1 is possible
-                    const ok = iConfirm(t('notEnoughSpaceNoReplica') + note);
-                    if (!ok) { setStatus(t('canceled')); return; }
-                    chosenR = 1;
-                }
-
-                setStatus(t('uploadingDistributed'));
-                const up2 = await window.api.uploadFileDialog(targetDiskId, res.folderId, {
-                    forceDistributed: true,
-                    uploadToken: res.uploadToken, // the file picked above (CL-014)
-                    replicationFactor: chosenR
-                });
+                const up2 = await uploadDistributedOffer(targetDiskId, res);
+                if (!up2) return;
 
                 try {
                     const reps = up2 && up2.file && Array.isArray(up2.file._manifestReplicas) ? up2.file._manifestReplicas : null;
@@ -1912,6 +1907,12 @@ document.addEventListener('DOMContentLoaded', () => {
         return { diskId: state.diskId, folderId: currentFolderId() || 'root' };
     }
 
+    // Why a dropped file was not uploaded, from the code main sends (CL-019).
+    function dropErrorText(code) {
+        const known = { EBUSY: 'dropBusy', EACCES: 'dropNoAccess', EPERM: 'dropNoAccess', ENOENT: 'dropGone', LINK_SKIPPED: 'dropLink', NOT_A_FILE: 'dropNotAFile' };
+        return known[code] ? t(known[code]) : friendlyError({ message: String(code) });
+    }
+
     async function handleLocalDrop(files) {
         const target = currentUploadTarget();
         if (!target) {
@@ -1921,9 +1922,37 @@ document.addEventListener('DOMContentLoaded', () => {
 
         try {
             setStatus(t('uploading'));
-            await window.api.uploadDroppedFiles(target.diskId, target.folderId, files);
+            const res = await window.api.uploadDroppedFiles(target.diskId, target.folderId, files);
+            if (res.noPaths) {
+                setStatus(t('ready'));
+                iAlert(t('dropOnlyLocalFiles'));
+                return;
+            }
+            if (res.canceled) {
+                await loadFolder();
+                setStatus(t('canceled'));
+                return;
+            }
+            hideOverlay(); // the questions below must not stand under the progress
+            const failed = res.failed.map(x => `${x.name}: ${dropErrorText(x.error)}`);
+            // the files that do not fit on the disk: one question each, as from the Upload button
+            for (const offer of res.offers) {
+                try {
+                    const up = await uploadDistributedOffer(target.diskId, offer);
+                    if (up && up.canceled) { // Cancel stops the whole drop, as during the upload above
+                        await loadFolder();
+                        setStatus(t('canceled'));
+                        return;
+                    }
+                } catch (e) {
+                    failed.push(`${offer.name}: ${friendlyError(e)}`);
+                }
+            }
             await loadFolder();
-            setStatus(t('ready'));
+            setStatus(failed.length ? t('error') : t('ready'));
+            if (failed.length) {
+                iAlert(`${t('uploadSomeFailed', failed.length)}\n\n${failed.slice(0, 10).join('\n')}${failed.length > 10 ? '\n...' : ''}`);
+            }
         } catch (e) {
             console.error(e);
             setStatus(t('error'));
