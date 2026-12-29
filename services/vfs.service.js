@@ -193,6 +193,15 @@ class VirtualFS {
         return index;
     }
 
+    // The adapter of a disk for one operation. A disk no longer in Cloudly is DISK_NOT_FOUND,
+    // not "not supported" (CL-064).
+    _adapterFor(disk, method, what) {
+        const adapter = this.adapters[disk];
+        if (!adapter) throw Object.assign(new Error(`DISK_NOT_FOUND: the disk ${disk} is no longer in Cloudly`), { code: 'DISK_NOT_FOUND' });
+        if (typeof adapter[method] !== 'function') throw new Error(`${what} is not supported for this provider`);
+        return adapter;
+    }
+
     // Item ids are checked here too, whatever their source (the page, a manifest): they go
     // into API URLs (CL-014, services/ids.js).
     async listFiles(disk, folderId = 'root', options = {}) {
@@ -303,10 +312,7 @@ class VirtualFS {
     async download(disk, fileId) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(fileId, 'file id');
-        const adapter = this.adapters[disk];
-        if (!adapter || typeof adapter.download !== 'function') {
-            throw new Error('Download is not supported for this provider');
-        }
+        const adapter = this._adapterFor(disk, 'download', 'Download');
         return await adapter.download(fileId);
     }
 
@@ -349,10 +355,7 @@ class VirtualFS {
     async _rename(disk, itemId, name) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(itemId);
-        const adapter = this.adapters[disk];
-        if (!adapter || typeof adapter.rename !== 'function') {
-            throw new Error('Rename is not supported for this provider');
-        }
+        const adapter = this._adapterFor(disk, 'rename', 'Rename');
         return await adapter.rename(itemId, name);
     }
 
@@ -425,10 +428,7 @@ class VirtualFS {
     async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal, conflictBehavior }) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(folderId, 'folder id');
-        const adapter = this.adapters[disk];
-        if (!adapter || typeof adapter.uploadStream !== 'function') {
-            throw new Error('Upload is not supported for this provider');
-        }
+        const adapter = this._adapterFor(disk, 'uploadStream', 'Upload');
         // stallTimeoutMs: a connection that takes no data that long fails the request (CL-060)
         return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior, stallTimeoutMs: this.stallTimeoutMs });
     }
@@ -438,10 +438,7 @@ class VirtualFS {
     async createFolder(disk, parentId, name) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(parentId, 'folder id');
-        const adapter = this.adapters[disk];
-        if (!adapter || typeof adapter.createFolder !== 'function') {
-            throw new Error('Creating folders is not supported for this provider');
-        }
+        const adapter = this._adapterFor(disk, 'createFolder', 'Creating folders');
         const res = await adapter.createFolder(parentId, name);
         assertItemId(res && res.id, 'new folder id');
         return res;
@@ -453,10 +450,7 @@ class VirtualFS {
     async deleteFile(disk, fileId, { permanent = false } = {}) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(fileId, 'file id');
-        const adapter = this.adapters[disk];
-        if (!adapter || typeof adapter.deleteFile !== 'function') {
-            throw new Error('Delete is not supported for this provider');
-        }
+        const adapter = this._adapterFor(disk, 'deleteFile', 'Delete');
         return await adapter.deleteFile(fileId, { permanent });
     }
 
@@ -1530,7 +1524,7 @@ const GONE = Symbol('gone');
 // A disk an upload can no longer use for its parts: full, not connected, refusing writes, or
 // no longer added.
 function isDiskOut(e) {
-    return !!e && (['NOT_ENOUGH_SPACE', 'NOT_CONNECTED', 'INSUFFICIENT_PERMISSIONS'].includes(e.code) || /^Upload is not supported for this provider/.test(errMessage(e)));
+    return !!e && (['NOT_ENOUGH_SPACE', 'NOT_CONNECTED', 'INSUFFICIENT_PERMISSIONS', 'DISK_NOT_FOUND'].includes(e.code) || /^Upload is not supported for this provider/.test(errMessage(e)));
 }
 
 // Waits ms, or until the signal aborts: then throws its reason.

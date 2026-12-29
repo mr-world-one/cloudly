@@ -136,6 +136,9 @@ document.addEventListener('DOMContentLoaded', () => {
         const noRoom = /DISTRIBUTED_NO_ROOM:.*?(?:; not available: (.+))?$/.exec(msg);
         if (noRoom) return t('notEnoughSpaceAnywhere') + unavailableNote(noRoom[1] ? noRoom[1].split(', ') : []);
         if (msg.includes('NOT_CONNECTED')) return t('providerNotConnected');
+        // a disk cannot be removed while a transfer runs; a removed one is gone (CL-064)
+        if (msg.includes('DISK_BUSY')) return t('diskBusy');
+        if (msg.includes('DISK_NOT_FOUND')) return t('diskNotFound');
         // a dead connection (CL-060); a missing part names its own cause
         if (msg.includes('TRANSFER_STALLED') && !msg.includes('CHUNK_MISSING')) return t('connectionLost');
         // the local file changed while it was being uploaded (CL-082)

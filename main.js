@@ -912,6 +912,12 @@ ipc.handle('add-disk', { providerId: f.pattern(/^[a-z]{1,32}$/), position: f.opt
 });
 
 ipc.handle('remove-disk', { diskId: f.diskId }, async (_, { diskId }) => {
+    // Not while a transfer runs (CL-064): it would go on with the old adapter or fail with a
+    // misleading error, and a failed distributed upload could not remove its parts there.
+    // Every job counts: a distributed file, a ZIP or the duplicate search may use any disk.
+    if (jobs.size > 0) {
+        throw Object.assign(new Error(`DISK_BUSY: ${diskId} cannot be removed while a transfer runs`), { code: 'DISK_BUSY' });
+    }
     // Disconnects the account too (see VirtualFS.removeDisk); throws if that fails.
     const idx = await vfs.removeDisk(diskId);
     if (idx !== -1) {
