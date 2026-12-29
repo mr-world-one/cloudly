@@ -73,6 +73,13 @@ function isInvalidGrant(err) {
     return msg.includes('invalid_grant') || errorCode === 'invalid_grant';
 }
 
+// Drive refuses an upload into a full account with 403, reason storageQuotaExceeded (CL-021).
+function isStorageFull(err) {
+    const data = err && err.response && err.response.data;
+    const errors = [...((err && err.errors) || []), ...((data && data.error && data.error.errors) || [])];
+    return errors.some(e => e && e.reason === 'storageQuotaExceeded');
+}
+
 // A value inside '...' in a Drive query: \ and ' must be escaped, or the value could
 // rewrite the query (CL-014).
 function driveQueryString(value) {
@@ -358,6 +365,7 @@ class GoogleProvider extends CloudProvider {
                 webViewLink: res.data.webViewLink
             };
         } catch (err) {
+            if (isStorageFull(err)) throw Object.assign(new Error('NOT_ENOUGH_SPACE: the Google Drive storage of this account is full'), { code: 'NOT_ENOUGH_SPACE' });
             this._handleAuthError(err);
         }
     }

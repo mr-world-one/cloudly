@@ -398,7 +398,9 @@ class VirtualFS {
         return items.filter(it => (it.type === 'file') && names.isManifestName(it.name));
     }
 
-    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, replicationFactor }) {
+    // fullDisks: disks whose cloud has just refused this file for lack of space; they get no
+    // part whatever their quota says (CL-021).
+    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, replicationFactor, fullDisks = [] }) {
 
         const R = (typeof replicationFactor === 'number' && replicationFactor >= 1) ? Math.min(replicationFactor, 2) : 2;
 
@@ -416,6 +418,7 @@ class VirtualFS {
 
         const quotaEntries = await Promise.all(
             disks.map(async (d) => {
+                if (fullDisks.includes(d)) return { diskId: d, remaining: 0 };
                 const q = await this.getDiskQuota(d);
                 return { diskId: d, remaining: typeof q.remaining === 'number' ? q.remaining : Number.MAX_SAFE_INTEGER };
             })
@@ -636,20 +639,27 @@ class VirtualFS {
                     if (r && r.diskId) usedDiskIds.add(r.diskId);
                 }
             }
-            if (targetDiskId && disks.includes(targetDiskId)) {
-                usedDiskIds.add(targetDiskId);
-            }
+            // A target disk without parts only shows the file. If it is full the file is whole
+            // without that copy: it is then shown on its other disks (CL-021).
+            const optionalDisk = targetDiskId && disks.includes(targetDiskId) && !usedDiskIds.has(targetDiskId) ? targetDiskId : null;
+            if (optionalDisk) usedDiskIds.add(optionalDisk);
 
             const replicas = [];
             for (const d of [...usedDiskIds]) {
-                const up = await this.uploadStream(d, {
-                    folderId: 'root',
-                    name: manifestName,
-                    mimeType: 'application/json',
-                    size: manifestBody.length,
-                    stream: Readable.from(manifestBody),
-                    conflictBehavior: 'fail'
-                });
+                let up;
+                try {
+                    up = await this.uploadStream(d, {
+                        folderId: 'root',
+                        name: manifestName,
+                        mimeType: 'application/json',
+                        size: manifestBody.length,
+                        stream: Readable.from(manifestBody),
+                        conflictBehavior: 'fail'
+                    });
+                } catch (e) {
+                    if (d === optionalDisk && e && e.code === 'NOT_ENOUGH_SPACE') continue;
+                    throw e;
+                }
                 createdFiles.push({ diskId: d, fileId: up.id });
                 replicas.push({ diskId: d, manifestFileId: up.id });
             }

@@ -928,25 +928,64 @@ ipc.handle('disconnect', { providerId: f.diskId }, async (_, { providerId }) => 
 
 // A file picked in the upload dialog that waits for the user to confirm a distributed
 // upload: the page gets a token for it, never its path, and the second step names the file
-// by that token (CL-014). token -> { filePath, disk, expiresAt }; each token works once.
+// by that token (CL-014). token -> { filePath, disk, refused, expiresAt }; each token works
+// once. refused: the cloud of `disk` has just refused this file for lack of space (CL-021).
 const UPLOAD_PICK_TTL_MS = 30 * 60 * 1000;
 const uploadPicks = new Map();
 
-function rememberUploadPick(filePath, disk) {
+function rememberUploadPick(filePath, disk, refused) {
     const now = Date.now();
     for (const [t, p] of uploadPicks) if (p.expiresAt <= now) uploadPicks.delete(t);
     const token = crypto.randomBytes(16).toString('hex');
-    uploadPicks.set(token, { filePath, disk, expiresAt: now + UPLOAD_PICK_TTL_MS });
+    uploadPicks.set(token, { filePath, disk, refused: !!refused, expiresAt: now + UPLOAD_PICK_TTL_MS });
     return token;
 }
 
+// -> { filePath, refused }
 function takeUploadPick(token, disk) {
     const pick = uploadPicks.get(token);
     uploadPicks.delete(token);
     if (!pick || pick.expiresAt <= Date.now() || pick.disk !== disk) {
         throw Object.assign(new Error('UPLOAD_PICK_GONE: pick the file again'), { code: 'UPLOAD_PICK_GONE' });
     }
-    return pick.filePath;
+    return { filePath: pick.filePath, refused: pick.refused };
+}
+
+// Free bytes on a disk. A plan without a limit has no number: Infinity. A quota that cannot be
+// read gives `unreadable`: Infinity where the upload itself will tell, 0 where we plan on
+// that disk (CL-021).
+async function freeSpace(disk, unreadable) {
+    try {
+        const q = await vfs.getDiskQuota(disk);
+        return q && typeof q.remaining === 'number' ? q.remaining : Infinity;
+    } catch {
+        return unreadable;
+    }
+}
+
+// Whether `copies` copies of a file fit on disks with these free bytes. The copies of a part
+// are on different disks, so a disk holds at most one copy of each byte: min(free, size).
+function roomFor(free, size, copies) {
+    return free.reduce((sum, bytes) => sum + Math.min(bytes, size), 0) >= copies * size;
+}
+
+// The answer that makes the page offer a distributed upload of a file that does not fit on
+// its disk: whether it fits across the disks without a replica (R=1) and with one (R=2).
+// refused: the cloud has just refused the file, so that disk counts as full.
+async function distributedOffer(disk, filePath, name, size, refused) {
+    const free = await Promise.all(vfs.listDisks().map(d => (refused && d.id === disk ? 0 : freeSpace(d.id, 0))));
+    return {
+        ok: true,
+        mode: 'distributed',
+        needsConfirm: true,
+        reason: 'NOT_ENOUGH_SPACE',
+        uploadToken: rememberUploadPick(filePath, disk, refused),
+        name,
+        size,
+        canR1: roomFor(free, size, 1),
+        canR2: roomFor(free, size, 2),
+        jobId: null
+    };
 }
 
 // Since Electron 43 a dialog without defaultPath opens in Downloads, not in the folder used
@@ -985,7 +1024,8 @@ ipc.handle('upload-file-dialog', {
 
     try {
         const forceDistributed = !!options.forceDistributed;
-        let filePath = options.uploadToken ? takeUploadPick(options.uploadToken, disk) : null;
+        const pick = options.uploadToken ? takeUploadPick(options.uploadToken, disk) : null;
+        let filePath = pick ? pick.filePath : null;
 
         if (!filePath) {
             const startDir = lastUploadDir();
@@ -1009,72 +1049,31 @@ ipc.handle('upload-file-dialog', {
         const name = path.basename(filePath);
         const mimeType = mime.lookup(name) || 'application/octet-stream';
 
-        // If file fits in selected disk -> normal upload
-        let quota = null;
-        try {
-            quota = await vfs.getDiskQuota(disk);
-        } catch {
-            quota = null;
-        }
-
-        const canFit = quota && typeof quota.remaining === 'number' ? quota.remaining >= size : false;
-
-        // If doesn't fit and not forced: compute replication feasibility and ask UI.
-        if (!canFit && !forceDistributed) {
-            const allDisks = vfs.listDisks().map(d => d.id);
-            const quotas = await Promise.allSettled(allDisks.map(d => vfs.getDiskQuota(d)));
-            const diskQuota = allDisks.map((d, i) => {
-                const r = quotas[i];
-                return {
-                    diskId: d,
-                    quota: (r.status === 'fulfilled') ? r.value : { total: undefined, used: undefined, remaining: undefined }
-                };
-            });
-
-            // Calculate total free space across all disks
-            const totalFree = diskQuota.reduce((sum, dq) => {
-                const rem = dq.quota && typeof dq.quota.remaining === 'number' ? dq.quota.remaining : 0;
-                return sum + rem;
-            }, 0);
-
-            // R=1 feasibility: total free >= file size
-            const canR1 = totalFree >= size;
-
-            // R=2 feasibility: need 2x file size AND at least 2 disks
-            // More precisely: sort remaining desc, check top-2 have enough combined
-            const remainingSorted = diskQuota
-                .map(dq => dq.quota && typeof dq.quota.remaining === 'number' ? dq.quota.remaining : 0)
-                .sort((a, b) => b - a);
-            const canR2 = allDisks.length >= 2 && totalFree >= size * 2 && remainingSorted.length >= 2;
-
-            finishJob(jobId);
-            return {
-                ok: true,
-                mode: 'distributed',
-                needsConfirm: true,
-                reason: 'NOT_ENOUGH_SPACE',
-                uploadToken: rememberUploadPick(filePath, disk),
-                name,
-                size,
-                diskQuota,
-                canR1,
-                canR2,
-                totalFree,
-                jobId: null
-            };
+        if (!forceDistributed) {
+            // Unknown free space (a plan without a limit, a quota that cannot be read) counts as
+            // enough: if the cloud is full after all, it refuses the upload (CL-021).
+            if (await freeSpace(disk, Infinity) < size) {
+                finishJob(jobId);
+                return await distributedOffer(disk, filePath, name, size, false);
+            }
+            const label = `I18N:transfer.uploading/${name}`;
+            sendProgress({ jobId, label, transferred: 0, total: size, done: false });
+            try {
+                const up = await uploadLocalStream(disk, { filePath, folderId: 'root', name, mimeType, size, jobId, label });
+                sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
+                finishJob(jobId);
+                return { ok: true, mode: 'single', file: up, jobId };
+            } catch (e) {
+                if (!e || e.code !== 'NOT_ENOUGH_SPACE') throw e;
+                sendProgress({ jobId, label, transferred: 0, total: size, done: true });
+                finishJob(jobId);
+                return await distributedOffer(disk, filePath, name, size, true);
+            }
         }
 
         const replicationFactor = (options && typeof options.replicationFactor === 'number') ? options.replicationFactor : 2;
-        const label = forceDistributed ? `I18N:transfer.uploadingDistributed/${name}` : `I18N:transfer.uploading/${name}`;
+        const label = `I18N:transfer.uploadingDistributed/${name}`;
         sendProgress({ jobId, label, transferred: 0, total: size, done: false });
-
-        if (canFit && !forceDistributed) {
-            const up = await uploadLocalStream(disk, { filePath, folderId: 'root', name, mimeType, size, jobId, label });
-
-            sendProgress({ jobId, label: `I18N:transfer.uploaded/${name}`, transferred: size, total: size, done: true });
-            finishJob(jobId);
-            return { ok: true, mode: 'single', file: up, jobId };
-        }
 
         // distributed upload across all disks
         const allDisks = vfs.listDisks().map(d => d.id);
@@ -1083,19 +1082,12 @@ ipc.handle('upload-file-dialog', {
             throw new Error(`Need at least ${minDisks} disk(s) for distributed upload`);
         }
 
-        // quick check: sum of remaining must be enough
-        const quotas = await Promise.allSettled(allDisks.map(d => vfs.getDiskQuota(d)));
-        const remainingList = quotas
-            .map((r, i) => ({ disk: allDisks[i], remaining: r.status === 'fulfilled' ? r.value.remaining : undefined }))
-            .filter(x => typeof x.remaining === 'number');
-
-        const totalRemaining = remainingList.reduce((a, x) => a + (x.remaining || 0), 0);
-        if (remainingList.length === 0) {
-            throw new Error('Cannot read quotas for distributed upload');
-        }
-
-        const requiredSpace = replicationFactor >= 2 ? size * 2 : size;
-        if (totalRemaining < requiredSpace) {
+        // A disk that has just refused this file is full, whatever its quota says. Otherwise
+        // refused here only if the known free space is not enough: a quota that cannot be
+        // read is left to the upload, which reports the real cause.
+        const fullDisks = pick && pick.refused ? [disk] : [];
+        const free = await Promise.all(allDisks.map(d => (fullDisks.includes(d) ? 0 : freeSpace(d, Infinity))));
+        if (!roomFor(free, size, replicationFactor)) {
             throw new Error(replicationFactor >= 2
                 ? 'Not enough combined free space across disks for replicated upload'
                 : 'Not enough combined free space across disks for distributed upload');
@@ -1113,6 +1105,7 @@ ipc.handle('upload-file-dialog', {
             mimeType,
             size,
             targetDiskId: disk,
+            fullDisks,
             replicationFactor,
             createChunkStream: (start, end) => {
                 const chunkIdx = Math.floor(start / chunkSize);

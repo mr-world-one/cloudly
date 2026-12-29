@@ -1557,6 +1557,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const res = await window.api.uploadFileDialog(targetDiskId);
 
             if (res && res.ok && res.mode === 'distributed' && res.needsConfirm) {
+                hideOverlay(); // the cloud may have refused the file mid-upload (CL-021)
                 // Determine which replication options are available
                 const canR1 = !!res.canR1;
                 const canR2 = !!res.canR2;

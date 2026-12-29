@@ -121,6 +121,8 @@ async function graphUploadError(op, resp) {
     const err = new Error(`Graph ${op} failed: ${resp.status} ${text}`);
     err.status = resp.status;
     if (resp.status === 409 && /nameAlreadyExists/i.test(text)) err.code = 'NAME_CONFLICT';
+    // Graph: 507 Insufficient Storage, error code quotaLimitReached (CL-021)
+    if (resp.status === 507 || /quotaLimitReached|insufficientStorage/i.test(text)) err.code = 'NOT_ENOUGH_SPACE';
     return err;
 }
 
