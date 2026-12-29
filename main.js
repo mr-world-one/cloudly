@@ -186,13 +186,44 @@ function tryUnlink(filePath) {
     }
 }
 
+// Files opened or dragged out of Cloudly are downloaded here, each into a folder of its own so
+// that it keeps its name (CL-015). What is older than OPEN_TEMP_MAX_AGE_MS goes at the next
+// start: by then the program that opened it is done with it.
+const OPEN_TEMP_DIR = path.join(os.tmpdir(), 'cloudly-open');
+const OPEN_TEMP_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+
 function uniqueTempPath(originalName) {
-    const safe = safeFilename(originalName);
-    const ext = path.extname(safe);
-    const stem = path.basename(safe, ext);
-    const suffix = crypto.randomBytes(4).toString('hex');
-    const final = `${stem}-${suffix}${ext}`;
-    return path.join(os.tmpdir(), final);
+    const dir = path.join(OPEN_TEMP_DIR, crypto.randomBytes(6).toString('hex'));
+    fs.mkdirSync(dir, { recursive: true });
+    return path.join(dir, safeFilename(originalName));
+}
+
+// A temp file of uniqueTempPath, with its folder.
+function discardTemp(filePath) {
+    if (!filePath || path.dirname(path.dirname(filePath)) !== OPEN_TEMP_DIR) return;
+    try { fs.rmSync(path.dirname(filePath), { recursive: true, force: true }); } catch { /* in use: the next start */ }
+}
+
+function cleanOpenTemp() {
+    let names = [];
+    try { names = fs.readdirSync(OPEN_TEMP_DIR); } catch { return; }
+    for (const name of names) {
+        const p = path.join(OPEN_TEMP_DIR, name);
+        try {
+            if (Date.now() - fs.statSync(p).mtimeMs > OPEN_TEMP_MAX_AGE_MS) fs.rmSync(p, { recursive: true, force: true });
+        } catch { /* still open in a program: the next start */ }
+    }
+}
+
+// Windows treats the file as one from the internet (Mark of the Web), as a browser download:
+// SmartScreen asks before a program in it runs, Office opens it in Protected View (CL-015).
+function markFromInternet(filePath) {
+    if (process.platform !== 'win32') return;
+    try {
+        fs.writeFileSync(`${filePath}:Zone.Identifier`, '[ZoneTransfer]\r\nZoneId=3\r\n');
+    } catch (e) {
+        console.warn('[open] no Mark of the Web on', path.basename(filePath), e.code || e.message); // not NTFS
+    }
 }
 
 function createProgressStream({ jobId, label, totalBytes }) {
@@ -449,7 +480,10 @@ app.whenReady().then(async () => {
     createTray();
     // What distributed uploads that failed, or were cut off by a quit, left in the clouds
     // (CL-085): removed in the background once the window has had its first lists.
-    setTimeout(() => { vfs.cleanUpLeftovers().catch(() => { /* logged inside */ }); }, LEFTOVER_CLEANUP_DELAY_MS);
+    setTimeout(() => {
+        vfs.cleanUpLeftovers().catch(() => { /* logged inside */ });
+        cleanOpenTemp();
+    }, LEFTOVER_CLEANUP_DELAY_MS);
 });
 
 ipc.handle('cancel-transfer', { jobId: f.hex(16) }, (_, { jobId }) => {
@@ -820,6 +854,7 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
             await pipeline(dl.stream, dl.watchdog.activityTap(), prog, out);
         }
 
+        markFromInternet(tmpPath);
         sendProgress({ jobId, label: `Ready to drag ${shownName}`, done: true });
         finishJob(jobId);
 
@@ -832,7 +867,7 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
             for (let i = 0; i < entries.length - 40; i++) {
                 const p = entries[i][1].path;
                 dragCache.delete(entries[i][0]);
-                tryUnlink(p);
+                discardTemp(p);
             }
         }
 
@@ -842,7 +877,7 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
         const msg = String((e && e.message) ? e.message : e);
 
         if (msg.includes('CANCELED')) {
-            tryUnlink(tmpPath);
+            discardTemp(tmpPath);
             sendProgress({ jobId, label: 'Canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
@@ -850,13 +885,13 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
 
         // Friendly error for Google export limitations
         if ((e && e.code === 'EXPORT_NOT_SUPPORTED') || msg.includes('conversion is not supported')) {
-            tryUnlink(tmpPath);
+            discardTemp(tmpPath);
             sendProgress({ jobId, label: 'Error', error: 'This file type cannot be exported for drag/download.', done: true });
             finishJob(jobId);
             return { ok: false, error: 'EXPORT_NOT_SUPPORTED', jobId };
         }
 
-        tryUnlink(tmpPath);
+        discardTemp(tmpPath);
         sendProgress({ jobId, label: 'Error', error: msg, done: true });
         finishJob(jobId);
         throw e;
@@ -1290,20 +1325,20 @@ ipc.handle('download-file', { disk: f.diskId, fileId: f.itemId }, async (_, { di
         sendProgress({ jobId, label: `Opened ${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
         finishJob(jobId);
 
-        // open with default app
-        await shell.openPath(tmpPath);
+        markFromInternet(tmpPath);
+        await shell.openPath(tmpPath); // with the default app
 
         return { ok: true, path: tmpPath, name: streamRes.name, jobId };
     } catch (err) {
         const e = (dl && dl.watchdog.reason) || err;
         if (String(e.message || e).includes('CANCELED')) {
-            tryUnlink(tmpPath);
+            discardTemp(tmpPath);
             sendProgress({ jobId, label: 'Canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
-        tryUnlink(tmpPath);
+        discardTemp(tmpPath);
         sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
@@ -1351,18 +1386,19 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
         sendProgress({ jobId, label: `Opened ${name}`, transferred: total || transferred, total, done: true });
         finishJob(jobId);
 
+        markFromInternet(tmpPath);
         await shell.openPath(tmpPath);
 
         return { ok: true, path: tmpPath, name, jobId };
     } catch (e) {
         if (String(e.message || e).includes('CANCELED')) {
-            tryUnlink(tmpPath);
+            discardTemp(tmpPath);
             sendProgress({ jobId, label: 'Canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
-        tryUnlink(tmpPath);
+        discardTemp(tmpPath);
         sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
