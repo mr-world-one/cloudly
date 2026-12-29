@@ -1263,16 +1263,27 @@ class VirtualFS {
         return names.isInternalName(name);
     }
 
-    async _sha256OfRemoteFile(disk, fileId) {
-        const res = await this.downloadStream(disk, fileId);
-        const stream = res && res.stream ? res.stream : null;
-        if (!stream) throw new Error('Missing stream');
-
-        const hasher = crypto.createHash('sha256');
-        for await (const chunk of stream) {
-            hasher.update(chunk);
+    // The watchdog makes Cancel prompt, also in the middle of a big file, and fails a dead
+    // connection (no data for stallTimeoutMs) instead of hanging the search (CL-086).
+    async _sha256OfRemoteFile(disk, fileId, isCanceled) {
+        const wd = createTransferWatchdog({ isCanceled, stallTimeoutMs: this.stallTimeoutMs, label: 'hash' });
+        wd.arm();
+        try {
+            const res = await this.downloadStream(disk, fileId, { signal: wd.signal });
+            if (!res || !res.stream) throw new Error('Missing stream');
+            const stream = wd.attach(toNodeReadable(res.stream));
+            const hasher = crypto.createHash('sha256');
+            for await (const chunk of stream) {
+                wd.touch();
+                hasher.update(chunk);
+            }
+            if (wd.reason) throw wd.reason;
+            return hasher.digest('hex');
+        } catch (e) {
+            throw wd.reason || e;
+        } finally {
+            wd.dispose();
         }
-        return hasher.digest('hex');
     }
 
     async findDuplicatesAllDisks(options = {}, runtime = {}) {
@@ -1403,7 +1414,7 @@ class VirtualFS {
                 });
 
                 try {
-                    const sha256 = await this._sha256OfRemoteFile(diskId, fileId);
+                    const sha256 = await this._sha256OfRemoteFile(diskId, fileId, isCanceled);
                     const hk = `${sha256}|${g.key}`;
                     if (!hashGroups.has(hk)) hashGroups.set(hk, { sha256, name: it.name, size: it.size, items: [] });
                     hashGroups.get(hk).items.push({
@@ -1416,7 +1427,8 @@ class VirtualFS {
                         path: it._path
                     });
                 } catch {
-                    // if hashing fails, skip this item in deep results
+                    // A file that cannot be read is left out of the deep results; Cancel ends the search.
+                    throwIfCanceled();
                 }
             }
         }
