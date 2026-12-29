@@ -141,7 +141,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function friendlyError(err) {
-        const msg = (err && err.message) ? err.message : String(err);
+        // Electron puts the channel in front of an error from main (CL-079): only the error itself.
+        const msg = String((err && err.message) ? err.message : err)
+            .replace(/^Error invoking remote method '[^']*': /, '')
+            .replace(/^(?:[A-Z][A-Za-z]*)?Error: /, '');
         // vfs names the disks that did not answer; the user sees the names given to them (CL-074)
         const noRoom = /DISTRIBUTED_NO_ROOM:.*?(?:; not available: (.+))?$/.exec(msg);
         if (noRoom) return t('notEnoughSpaceAnywhere') + unavailableNote(noRoom[1] ? noRoom[1].split(', ') : []);
@@ -156,6 +159,9 @@ document.addEventListener('DOMContentLoaded', () => {
         // the file chosen to be overwritten is held by another program or read-only (CL-056)
         const busy = /SAVE_TARGET_BUSY: (.+) \([A-Z]+\)$/.exec(msg);
         if (busy) return t('cannotReplaceFile', busy[1]);
+        // the computer's own disk when saving (CL-079): full, or no right to write there
+        if (/\bENOSPC\b/.test(msg)) return t('localDiskFull');
+        if (/\b(EACCES|EPERM|EROFS)\b/.test(msg)) return t('localNoAccess');
         return msg;
     }
 
@@ -234,8 +240,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             if (p.error) {
-                setStatus(`${t('error')}: ${p.error}`);
-                showOverlay({ title: t('error'), subtitle: p.error, percent: undefined });
+                const text = friendlyError({ message: p.error });
+                setStatus(`${t('error')}: ${text}`);
+                showOverlay({ title: t('error'), subtitle: text, percent: undefined });
                 if (p.done) setTimeout(() => {
                     hideOverlay();
                     try { if (transferCancel) transferCancel.disabled = false; } catch { /* ignore */ }

@@ -135,6 +135,8 @@
             connectionLost: 'The connection to the cloud was lost: no data moved for too long. Check the internet connection and try again.',
             fileChangedDuringUpload: 'The file changed while it was being uploaded, so it was not saved. Upload it again once it is no longer changing.',
             cannotReplaceFile: 'Could not replace "{0}": it is open in another program or read-only. It was left as it was. Close it and try again, or save under another name.',
+            localDiskFull: 'There is not enough space on this computer\'s disk. Free some space or choose another place.',
+            localNoAccess: 'Cloudly may not write there. Choose another folder.',
             diskBusy: 'A transfer is running. Cancel it or wait until it ends, then remove the disk.',
             diskNotFound: 'This disk is no longer in Cloudly.',
 
@@ -300,6 +302,8 @@
             connectionLost: 'Зв’язок із хмарою втрачено: дані надто довго не передавалися. Перевірте інтернет і спробуйте ще раз.',
             fileChangedDuringUpload: 'Файл змінився під час завантаження, тому його не збережено. Завантажте його ще раз, коли він більше не змінюватиметься.',
             cannotReplaceFile: 'Не вдалося замінити «{0}»: файл відкритий в іншій програмі або доступний лише для читання. Його залишено без змін. Закрийте його й спробуйте ще раз або збережіть під іншою назвою.',
+            localDiskFull: 'На диску цього комп\'ютера бракує місця. Звільніть місце або виберіть інше місце.',
+            localNoAccess: 'Cloudly не має права записувати сюди. Виберіть іншу папку.',
             diskBusy: 'Зараз іде передача. Скасуйте її або дочекайтеся кінця, а тоді видаляйте диск.',
             diskNotFound: 'Цього диска вже немає в Cloudly.',
 
@@ -370,8 +374,9 @@
         for (const k of Object.keys(enPack)) {
             if (enPack[k] === s) return t(k, ...args);
         }
-        // fallback: as-is
-        return fmt(s, args);
+        // fallback: as-is. A finished text is not formatted again: {N} in a file name or a disk
+        // alias stays (CL-063).
+        return args.length ? fmt(s, args) : s;
     }
 
     function alertI18n(message, ...args) {
