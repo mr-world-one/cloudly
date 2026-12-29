@@ -749,17 +749,35 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
 
     try {
         dl = await openDownload(disk, fileId, jobId, 'drag');
-        const streamResRaw = dl.meta;
-        const stream = dl.stream;
+        let shownName = dl.meta.name;
 
-        tmpPath = uniqueTempPath(streamResRaw.name);
+        if (cloudlyNames.isManifestName(shownName)) {
+            // A distributed file: the user drags the file itself, rebuilt from its parts, not its
+            // manifest (CL-084). Decided here by the name, as list-files does.
+            closeDownload(dl);
+            dl = null;
+            const manifest = await vfs.loadManifestByFileId(disk, fileId);
+            shownName = manifest.displayName || 'file';
+            tmpPath = uniqueTempPath(shownName);
+            const total = manifest.size;
+            let transferred = 0;
+            sendProgress({ jobId, label: `Preparing drag ${shownName}`, transferred, total, done: false });
+            await vfs.reconstructDistributedToFile(manifest, tmpPath, {
+                isCanceled: () => isJobCanceled(jobId),
+                onChunk: (ch) => {
+                    transferred += ch.size;
+                    sendProgress({ jobId, label: `Preparing drag ${shownName}`, transferred, total, done: false });
+                }
+            });
+        } else {
+            tmpPath = uniqueTempPath(shownName);
+            sendProgress({ jobId, label: `Preparing drag ${shownName}`, transferred: 0, total: dl.meta.size, done: false });
+            const out = fs.createWriteStream(tmpPath);
+            const prog = createProgressStream({ jobId, label: `Preparing drag ${shownName}`, totalBytes: dl.meta.size });
+            await pipeline(dl.stream, dl.watchdog.activityTap(), prog, out);
+        }
 
-        sendProgress({ jobId, label: `Preparing drag ${streamResRaw.name}`, transferred: 0, total: streamResRaw.size, done: false });
-        const out = fs.createWriteStream(tmpPath);
-        const prog = createProgressStream({ jobId, label: `Preparing drag ${streamResRaw.name}`, totalBytes: streamResRaw.size });
-        await pipeline(stream, dl.watchdog.activityTap(), prog, out);
-
-        sendProgress({ jobId, label: `Ready to drag ${streamResRaw.name}`, done: true });
+        sendProgress({ jobId, label: `Ready to drag ${shownName}`, done: true });
         finishJob(jobId);
 
         // The page names this file to start-file-drag by the token, never by its path (CL-014).
