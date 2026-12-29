@@ -608,7 +608,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const fromIdx = items.findIndex(x => x.id === anchor);
         const toIdx = items.findIndex(x => x.id === toId);
         if (fromIdx === -1 || toIdx === -1) { selectSingle(toId); return; }
-        const [a, b] = fromIdx < toId ? [fromIdx, toId] : [toId, fromIdx];
+        const [a, b] = fromIdx < toIdx ? [fromIdx, toIdx] : [toIdx, fromIdx];
         const next = new Set();
         for (let i = a; i <= b; i++) next.add(items[i].id);
         state.selectedIds = next;
