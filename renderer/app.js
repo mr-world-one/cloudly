@@ -138,6 +138,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (msg.includes('TRANSFER_STALLED') && !msg.includes('CHUNK_MISSING')) return t('connectionLost');
         // the local file changed while it was being uploaded (CL-082)
         if (msg.includes('UPLOAD_SIZE_MISMATCH')) return t('fileChangedDuringUpload');
+        // the file chosen to be overwritten is held by another program or read-only (CL-056)
+        const busy = /SAVE_TARGET_BUSY: (.+) \([A-Z]+\)$/.exec(msg);
+        if (busy) return t('cannotReplaceFile', busy[1]);
         return msg;
     }
 

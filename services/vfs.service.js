@@ -4,12 +4,12 @@ const { OneDriveProvider } = require('../providers/onedrive.provider.js');
 const { Readable } = require('stream');
 const crypto = require('crypto');
 const fs = require('fs');
-const path = require('path');
 const { toNodeReadable, createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('./stream-utils.js');
 const names = require('./cloudly-names.js');
 const { DiskStore, parseDiskId } = require('./disk-store.js');
 const { assertItemId } = require('./ids.js');
 const { uploadSizeMismatch } = require('./upload-request.js');
+const { partialPathFor, replaceWith } = require('./safe-save.js');
 
 // The largest part of a distributed file; parts have never been larger.
 const MAX_PART_BYTES = 32 * 1024 * 1024;
@@ -807,7 +807,7 @@ class VirtualFS {
 
             await fh.close();
             fhClosed = true;
-            await renameWithRetry(tmpPath, outPath);
+            await replaceWith(tmpPath, outPath);
             return true;
         } catch (e) {
             if (!fhClosed) {
@@ -1272,30 +1272,6 @@ function isNotFoundError(e) {
     const status = e.status ?? (e.response && e.response.status) ?? e.code;
     if (Number(status) === 404) return true;
     return /^Graph [A-Za-z ]+ failed: 404\b/.test(errMessage(e));
-}
-
-// Temp file next to outPath for reconstruction. The stem is shortened so the name stays
-// within the 255-character filename limit even for long target names.
-function partialPathFor(outPath) {
-    const base = Array.from(path.basename(outPath)).slice(0, 100).join('');
-    return path.join(path.dirname(outPath), `${base}.${crypto.randomBytes(6).toString('hex')}.cloudly-partial`);
-}
-
-// On Windows a just-closed file is often briefly locked by antivirus or the indexer, which
-// makes rename fail with EPERM/EACCES/EBUSY; retry for a few seconds before giving up.
-async function renameWithRetry(from, to) {
-    const retryable = new Set(['EPERM', 'EACCES', 'EBUSY']);
-    let delay = 50;
-    for (let attempt = 0; ; attempt++) {
-        try {
-            await fs.promises.rename(from, to);
-            return;
-        } catch (e) {
-            if (!retryable.has(e && e.code) || attempt >= 8) throw e;
-            await new Promise(r => setTimeout(r, delay));
-            delay = Math.min(delay * 2, 1000);
-        }
-    }
 }
 
 function uniqueTargets(targets) {

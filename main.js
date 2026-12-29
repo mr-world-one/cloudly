@@ -19,6 +19,7 @@ const { getOAuthCallbackPort } = require('./services/config.js');
 const { toNodeReadable, chainStreams, createTransferWatchdog } = require('./services/stream-utils.js');
 const cloudlyNames = require('./services/cloudly-names.js');
 const { createIpcGuard, f } = require('./services/ipc-guard.js');
+const { partialPathFor, checkReplaceable, replaceWith } = require('./services/safe-save.js');
 
 dotenv.config();
 
@@ -525,6 +526,7 @@ ipc.handle('download-distributed-saveas', { disk: f.diskId, manifestFileId: f.it
         }
 
         outPath = res.filePath;
+        await checkReplaceable(outPath);
 
         const total = typeof manifest.size === 'number' ? manifest.size : undefined;
         sendProgress({ jobId, label: `I18N:transfer.reconstructing/${defaultName}`, transferred: 0, total, done: false });
@@ -567,6 +569,7 @@ ipc.handle('download-distributed-saveas', { disk: f.diskId, manifestFileId: f.it
 ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (_, { disk, fileId }) => {
     const jobId = newJob();
     let outPath = null;
+    let partPath = null;
     let dl = null;
 
     try {
@@ -588,14 +591,20 @@ ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (
         }
 
         outPath = res.filePath;
+        // Into a temp file next to it: a file already there is replaced only by a finished one,
+        // and a failure or a cancel leaves it as it was (CL-056).
+        await checkReplaceable(outPath);
+        partPath = partialPathFor(outPath);
 
         sendProgress({ jobId, label: `I18N:transfer.downloading/${streamRes.name}`, transferred: 0, total: streamRes.size, done: false });
 
-        const out = fs.createWriteStream(outPath);
+        const out = fs.createWriteStream(partPath, { flags: 'wx' });
         const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${streamRes.name}`, totalBytes: streamRes.size });
 
         dl.watchdog.arm();
         await pipeline(streamRes.stream, dl.watchdog.activityTap(), prog, out);
+        await replaceWith(partPath, outPath);
+        partPath = null;
 
         sendProgress({ jobId, label: `I18N:transfer.downloaded/${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
         finishJob(jobId);
@@ -603,13 +612,13 @@ ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (
     } catch (err) {
         const e = (dl && dl.watchdog.reason) || err;
         if (String(e.message || e).includes('CANCELED')) {
-            tryUnlink(outPath);
+            tryUnlink(partPath);
             sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
-        tryUnlink(outPath);
+        tryUnlink(partPath);
         sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
@@ -621,6 +630,7 @@ ipc.handle('download-file-saveas', { disk: f.diskId, fileId: f.itemId }, async (
 ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, folderName: f.optional(f.text(MAX_NAME)) }, async (_, { disk, folderId, folderName }) => {
     const jobId = newJob();
     let outPath = null;
+    let partPath = null;
     let output = null;
     let archive = null;
 
@@ -640,8 +650,11 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
         }
 
         outPath = res.filePath;
+        // The ZIP is written next to it and replaces a file already there only once finished (CL-056).
+        await checkReplaceable(outPath);
+        partPath = partialPathFor(outPath);
 
-        output = fs.createWriteStream(outPath);
+        output = fs.createWriteStream(partPath, { flags: 'wx' });
         archive = archiver('zip', { zlib: { level: 9 } });
 
         // Settles on the first failure of the output file, the archiver or any entry stream.
@@ -708,6 +721,8 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
         if (zipError) throw zipError;
 
         await Promise.all([archive.finalize(), done]);
+        await replaceWith(partPath, outPath);
+        partPath = null;
 
         sendProgress({ jobId, label: `I18N:transfer.saved/${path.basename(outPath)}`, done: true });
         finishJob(jobId);
@@ -723,13 +738,13 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
         }
 
         if (String(e.message || e).includes('CANCELED')) {
-            tryUnlink(outPath);
+            tryUnlink(partPath);
             sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
-        tryUnlink(outPath);
+        tryUnlink(partPath);
         sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
