@@ -552,6 +552,9 @@ ipc.handle('list-all-items', { options: f.optional(f.object({ pageSize: f.option
     const items = (res && res.items) ? res.items : [];
 
     const out = [];
+    // A distributed file has a manifest copy on each disk with its parts: one entry for all of
+    // them (CL-087). Delete and rename find every copy by the tag anyway (CL-004, CL-058).
+    const shownTags = new Set();
 
     for (const it of items) {
         const n = it.name || '';
@@ -561,6 +564,9 @@ ipc.handle('list-all-items', { options: f.optional(f.object({ pageSize: f.option
 
         // convert manifest into virtual file
         if (cloudlyNames.isManifestName(n)) {
+            const tag = cloudlyNames.manifestTagOf(n);
+            if (tag && shownTags.has(tag)) continue;
+            if (tag) shownTags.add(tag);
             out.push({
                 ...it,
                 type: 'file',
