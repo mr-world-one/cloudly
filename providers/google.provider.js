@@ -206,7 +206,7 @@ class GoogleProvider extends CloudProvider {
     }
 
     _handleAuthError(err) {
-        // Якщо токен застарів/відкликано — видаляємо і кидаємо зрозумілу помилку
+        // РЇРєС‰Рѕ С‚РѕРєРµРЅ Р·Р°СЃС‚Р°СЂС–РІ/РІС–РґРєР»РёРєР°РЅРѕ вЂ” РІРёРґР°Р»СЏС”РјРѕ С– РєРёРґР°С”РјРѕ Р·СЂРѕР·СѓРјС–Р»Сѓ РїРѕРјРёР»РєСѓ
         if (isInvalidGrant(err)) {
             console.warn('[GoogleProvider] Token expired or revoked, clearing stored token');
             this.tokenStore.delete(this.id, this.accountKey);

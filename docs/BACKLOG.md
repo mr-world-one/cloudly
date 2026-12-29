@@ -23,7 +23,6 @@ _(порожньо)_
 - [ ] **CL-059** · test — Ручна перевірка фіксів на справжніх акаунтах Google і OneDrive (чекліст)
 - [ ] **CL-027** · bug — Якщо OAuth-сервер не стартував, вікна немає; запасний порт ламає redirect URI
 - [ ] **CL-030** · debt — Немає тестів, лінтера і CI
-- [ ] **CL-031** · debt — Змішані кодування (частина файлів у Windows-1251), загублені символи
 - [ ] **CL-043** · feature — Маніфест v2: постійні ID акаунтів, прихована папка `.cloudly/`, міграція з v1
 - [ ] **CL-050** · release — Верифікація OAuth-застосунку в Google (restricted scope, аудит CASA)
 - [ ] **CL-051** · release — Publisher verification у Microsoft
@@ -118,6 +117,7 @@ _(порожньо)_
 - [x] **CL-057** · bug — `download-file-saveas` відкриває скачування до діалогу (витік при скасуванні вже виправлено, лишилось відкривати після діалогу) · 2026-12-29 · _хеш_
 - [x] **CL-029** · bug — Закриття вікна завжди блокується; велика PNG як іконка в треї · 2026-12-29 · _хеш_
 - [x] **CL-073** · bug — Без іконки трею вийти із застосунку неможливо · 2026-12-29 · _хеш_
+- [x] **CL-031** · debt — Змішані кодування (частина файлів у Windows-1251), загублені символи · 2026-12-29 · _хеш_
 
 ---
 
@@ -600,6 +600,7 @@ Preload викликає `upload-local-paths`, але в main такого об�
 **debt · P1** · `renderer/app.js`, `providers/google.provider.js`, `providers/cloud-provider.js`, `.env.example`
 Ці файли в Windows-1251. Частину символів уже загублено: стрілки сортування (`renderer/app.js:784`, показуються як `?`), CSS `auto?` (`renderer/app.js:1593`).
 **Як виправити:** перекодувати в UTF-8, додати `.editorconfig`, повернути символи.
+**Зроблено:** `renderer/app.js`, `providers/google.provider.js`, `providers/cloud-provider.js` і `.env.example` перекодовано з Windows-1251 в UTF-8; у `i18n.js` і `styles.css` прибрано BOM. Повернуто стрілки сортування ▲/▼ і `flex:1 1 auto;`. Додано `.editorconfig`, правило в `CLAUDE.md` оновлено.
 
 ### CL-032 — Мертвий код
 **debt · P2**

@@ -104,7 +104,7 @@ document.addEventListener('DOMContentLoaded', () => {
         btnLang.textContent = (lang === 'uk') ? 'ENG' : 'UKR';
     }
 
-    // === Ïåðåìèêà÷ ìîâè ===
+    // === ÐŸÐµÑ€ÐµÐ¼Ð¸ÐºÐ°Ñ‡ Ð¼Ð¾Ð²Ð¸ ===
     if (btnLang) {
         btnLang.addEventListener('click', async () => {
             const nextLang = getUiLang() === 'uk' ? 'en' : 'uk';
@@ -799,7 +799,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!th) return;
         const ind = th.querySelector('.sort-ind');
         if (!ind) return;
-        ind.textContent = state.sortDir === 'asc' ? '?' : '?';
+        ind.textContent = state.sortDir === 'asc' ? 'â–²' : 'â–¼';
     }
 
     function showColMenu({ key, label, x, y }) {
@@ -1711,7 +1711,7 @@ document.addEventListener('DOMContentLoaded', () => {
             hint.textContent = t('duplicatesHint');
 
             const list = document.createElement('div');
-            list.style.cssText = 'overflow:auto;border:1px solid #e2e8f0;border-radius:12px;padding:10px;flex:1 1 auto?';
+            list.style.cssText = 'overflow:auto;border:1px solid #e2e8f0;border-radius:12px;padding:10px;flex:1 1 auto;';
 
             const footer = document.createElement('div');
             footer.style.cssText = 'display:flex;justify-content:flex-end;gap:8px';

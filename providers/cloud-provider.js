@@ -18,37 +18,37 @@ class CloudProvider {
         return this._signIn ? this._signIn.expiresAt : null;
     }
 
-    // Возвращает массив файлов/папок в папке folderId
+    // Р’РѕР·РІСЂР°С‰Р°РµС‚ РјР°СЃСЃРёРІ С„Р°Р№Р»РѕРІ/РїР°РїРѕРє РІ РїР°РїРєРµ folderId
     async listFiles(folderId = 'root') {
         throw new Error('listFiles not implemented');
     }
 
-    // Скачивание файла
+    // РЎРєР°С‡РёРІР°РЅРёРµ С„Р°Р№Р»Р°
     async download(fileId) {
         throw new Error('download not implemented');
     }
 
-    // Загрузка файла
+    // Р—Р°РіСЂСѓР·РєР° С„Р°Р№Р»Р°
     async upload(folderId, file) {
         throw new Error('upload not implemented');
     }
 
-    // Возвращает статус подключения { connected: boolean, providerId }
+    // Р’РѕР·РІСЂР°С‰Р°РµС‚ СЃС‚Р°С‚СѓСЃ РїРѕРґРєР»СЋС‡РµРЅРёСЏ { connected: boolean, providerId }
     async status() {
         throw new Error('status not implemented');
     }
 
-    // Начать OAuth-потік, вернуть URL для авторизации
+    // РќР°С‡Р°С‚СЊ OAuth-РїРѕС‚С–Рє, РІРµСЂРЅСѓС‚СЊ URL РґР»СЏ Р°РІС‚РѕСЂРёР·Р°С†РёРё
     async startAuth() {
         throw new Error('startAuth not implemented');
     }
 
-    // Завершить auth, принять код/токен и сохранить
+    // Р—Р°РІРµСЂС€РёС‚СЊ auth, РїСЂРёРЅСЏС‚СЊ РєРѕРґ/С‚РѕРєРµРЅ Рё СЃРѕС…СЂР°РЅРёС‚СЊ
     async completeAuth(params) {
         throw new Error('completeAuth not implemented');
     }
 
-    // Отсоединить аккаунт
+    // РћС‚СЃРѕРµРґРёРЅРёС‚СЊ Р°РєРєР°СѓРЅС‚
     async disconnect() {
         throw new Error('disconnect not implemented');
     }
