@@ -17,7 +17,7 @@ _(порожньо)_
 ## 📋 Черга
 
 ### P0
-- [ ] **CL-012** · security — Справжні client secret зашиті в інсталятор
+- [ ] **CL-068** · release — Зареєструвати OAuth-клієнти як публічні (Google «Desktop app», Microsoft «Mobile and desktop») і прибрати старі секрети: без цього інсталятор не входить у хмари
 
 ### P1
 - [ ] **CL-059** · test — Ручна перевірка фіксів на справжніх акаунтах Google і OneDrive (чекліст)
@@ -92,7 +92,8 @@ _(порожньо)_
 - [x] **CL-006** · bug — Список дисків не зберігається між запусками; видалений диск тихо підключався знову · 2026-12-28 · `81e2f3e`, `36fe6e2`
 - [x] **CL-008** · bug — Видалення в Google незворотне, оминає кошик · 2026-12-28 · `e5785e3`
 - [x] **CL-009** · security — XSS через назву файлу (`innerHTML`), CSP немає, це веде до запуску довільного коду · 2026-12-28 · `85ea5d5`
-- [x] **CL-010** · security — OAuth `state` не перевіряється: CSRF при вході дає змогу підключити акаунт зловмисника · 2026-12-28 · _не закомічено_
+- [x] **CL-010** · security — OAuth `state` не перевіряється: CSRF при вході дає змогу підключити акаунт зловмисника · 2026-12-28 · `a83bdfb`
+- [x] **CL-012** · security — Справжні client secret зашиті в інсталятор · 2026-12-28 · _не закомічено_
 
 ---
 
@@ -307,6 +308,26 @@ Refresh-токени з повним доступом до Drive лежать у
 **Як виправити:** Microsoft — зареєструвати як public client (платформа Mobile & desktop) з PKCE; код уже вміє працювати без секрету. Google — OAuth-клієнт типу «Desktop app» з PKCE. Якщо інсталятори вже передавали (Q5), ротувати секрети.
 **Готово, коли:** у збірці немає жодного секрету.
 Після CL-010 PKCE уже надсилається завжди для обох хмар, тож у коді лишається тільки не надсилати секрет. За довідкою Google, `client_secret` для desktop-клієнта в обміні коду необов'язковий. Решта — нова реєстрація клієнтів.
+**Зроблено:**
+- **У збірку потрапляють лише публічні налаштування OAuth.** Хук `beforePack` (`scripts/before-pack.js`, `scripts/oauth-public-config.js`) пише `build-gen/oauth-clients.json` за списком дозволених полів: client ID, redirect URI, tenant, scopes, порт. Секрети й `diskAliases` з `config.json` (особисті назви дисків теж їхали в кожну збірку) туди не потрапляють. Якщо в `config.json` немає client ID чи redirect URI, збірка зупиняється. Зібраний застосунок читає цей файл з `resources/oauth-clients.json` (`services/config.js`) замість `resources/config.json`.
+- **Перевірка готової збірки** (`scripts/after-pack.js`, `scripts/secret-guard.js`). Після пакування, до створення інсталятора, кожен файл збірки, разом із кожним файлом усередині `app.asar` і назвами в його заголовку, перевіряється на значення секретних ключів з `config.json` і `.env`, у UTF-8 та UTF-16. Поза `node_modules` у збірці також не може бути `config.json`, `.env` чи літерала `clientSecret: "…"`. Якщо щось знайдено, збірка зупиняється, а в повідомленні названо ключ і файл, але не значення. Перевірку можна запустити й окремо: `node scripts/secret-guard.js dist/win-unpacked`.
+- **`files` тепер список дозволеного:** `main.js`, `preload.js`, `assets`, `providers`, `renderer`, `services`. Раніше `**/*` клав в `app.asar` також `CLAUDE.md` і `docs/`. `config.json` electron-builder сам не брав в asar, але він ішов у `resources` через `extraResources`.
+- **Застосунок працює без секретів.**
+  - Google більше не вимагає `clientSecret` (`_ensureConfigured`). Без секрету google-auth-library надсилала б порожній `client_secret=` у кожному обміні коду й оновленні токена. Тепер цей параметр з таких запитів прибирається; решти запитів це не стосується.
+  - OneDrive і раніше вмів обходитися без секрету. Якщо секрет є (розробка через `npm start`), обидві хмари надсилають його, як і раніше.
+- **Перевірено:**
+  - `test-cl012`: справжній `main.js` і адаптери у двох режимах. З публічною конфігурацією, як у зібраному застосунку, вхід і оновлення токена в обох хмарах проходять без жодного `client_secret`, з PKCE. З dev-конфігурацією секрет надсилається.
+  - На старому коді (`a83bdfb`) 3 FAIL: Google без секрету не працював («not configured»), а при оновленні токена надсилав порожній `client_secret=`.
+  - `test-cl012-build`: справжня збірка electron-builder з вашим справжнім `config.json`, у scratchpad, без чіпання `dist/`.
+    - У `resources` лише `app.asar` і `oauth-clients.json`, у ньому тільки публічні ключі, client ID збігаються з `config.json`.
+    - В asar лише застосунок. Незалежне сканування 3782 файлів не знайшло жодного секрету.
+    - Зібраний `config.js` читає налаштування з `resources`.
+    - Збірку з підкладеним `config.json` хук зупинив і назвав обидва ключі. У журналах збірки немає жодного значення секрету.
+  - Контрольна збірка старим способом: сканер знайшов обидва секрети в `resources/config.json`.
+  - Повна регресія: усі 14 наборів, разом із новим `test-cl012`, проходять на Node 22 і на Electron 25 без прихованих `unhandledRejection`.
+- **Що лишилося:**
+  - нова реєстрація клієнтів і ротація старих секретів (→ CL-068). До цього зібраний інсталятор не ввійде в жодну хмару;
+  - зібраний застосунок досі шукає `config.json` і `.env` у поточній папці й поруч з exe (→ CL-016).
 
 ### CL-013 — Оновити Electron
 **security · P1** · `package.json` (electron 25.9.8)
@@ -326,6 +347,7 @@ Electron 25 не підтримується з кінця 2023 року. Breakin
 **security · P2** · `services/config.js:36-38`, `main.js:17`
 У зібраному застосунку `config.json` і `.env` спершу шукаються в поточній робочій папці. Запуск із папки з підкладеним конфігом підміняє OAuth-клієнтів.
 **Як виправити:** у зібраному застосунку читати лише з `resourcesPath`/`userData`; dotenv вмикати тільки при `!app.isPackaged`.
+Після CL-012 зібраний застосунок отримує свої налаштування з `resources/oauth-clients.json`. Але `config.json` у поточній папці чи поруч з exe і `.env` у поточній папці досі мають перевагу над ним, і так їм можна підсунути чужого клієнта чи секрет.
 
 ### CL-017 — Сторінка помилки OAuth
 **security · P3** · `services/oauth-callback-server.js:207-211`
@@ -541,6 +563,10 @@ README, LICENSE (у `package.json` вказано ISC, автор порожні
   - оновити вкладку «Drive connected»: помилка, а диск лишається підключеним, файли видно;
   - двічі натиснути «Підключити» і завершити вхід у старішій вкладці: помилка; у новішій вкладці вхід працює;
   - `netstat -ano | findstr 42813`: порожньо до «Підключити», `LISTENING` під час входу, знову порожньо приблизно за 5 с після входу.
+- після CL-012 і CL-068:
+  - `npm run dist:win` проходить, у журналі є `no secrets in the build`; `dist/win-unpacked/resources` містить лише `app.asar` і `oauth-clients.json`;
+  - встановлений застосунок підключає Google і OneDrive. Якщо Google відповідає `client_secret is missing` або `redirect_uri_mismatch`, а Microsoft — `AADSTS7000218` чи `AADSTS700025`, зберегти текст помилки (див. CL-068);
+  - через годину після входу (коли закінчиться access token) файли в обох хмарах видно: оновлення токена без секрету працює.
 
 ### CL-060 — Таймаут аплоаду
 **bug · P2** · `main.js` (`uploadLocalStream`), `providers/*.provider.js`
@@ -580,3 +606,18 @@ README, LICENSE (у `package.json` вказано ISC, автор порожні
 **ux · P3** · `main.js` (`onCallback`, `start-auth`), `renderer/app.js` (кнопка «Підключити», `onAuthUpdated`)
 Після «Підключити» застосунок одразу пише «Готово». Якщо вхід скасовано на сторінці згоди, прострочено чи обмін коду не вдався, про це знає лише вкладка браузера.
 **Як виправити:** надсилати в рендерер `auth-failed` з причиною, але лише тоді, коли `state` збігся з входом цього диска. Підроблені redirect не мають доходити до UI, інакше будь-яка сторінка зможе засипати застосунок повідомленнями. Поки вхід триває, показувати «Очікую на вхід у браузері…» з кнопкою «Скасувати».
+
+### CL-068 — Публічні OAuth-клієнти
+**release · P0** · Google Cloud Console, Azure portal (App registrations), `config.json`, `.env`
+Після CL-012 збірка не містить секретів і входить як публічний клієнт з PKCE. Поточні клієнти, найімовірніше, зареєстровані як вебзастосунки («Web application» в Google, платформа «Web» у Microsoft), а такі без секрету не працюють. Тож зібраний інсталятор не ввійде в жодну хмару, доки клієнтів не перереєстровано. Для розробки (`npm start` з секретами в `config.json`) усе працює, як і раніше.
+**Кроки для Google:**
+1. Google Cloud Console → APIs & Services → Credentials → Create credentials → OAuth client ID → тип **Desktop app** → Create.
+2. Вписати новий Client ID в `config.json` (`oauth.google.clientId`) і в `.env` (`GOOGLE_CLIENT_ID`), бо `.env` має перевагу. Прибрати `oauth.google.clientSecret` і `GOOGLE_CLIENT_SECRET`. Redirect URI лишається `http://localhost:42813/oauth/google/callback`.
+3. Старий Web-клієнт видалити або скинути його секрет. Його секрет лежить у кожній збірці з `dist/`, тож якщо інсталятори передавали (Q5), це обов'язково.
+**Кроки для Microsoft:**
+1. Azure portal → App registrations → застосунок Cloudly → Authentication → Add a platform → **Mobile and desktop applications** → custom redirect URI `http://localhost:42813/oauth/microsoft/callback`. Прибрати цю адресу з платформи «Web».
+2. Certificates & secrets → видалити client secret. Прибрати `oauth.microsoft.clientSecret` з `config.json` і `MS_CLIENT_SECRET` з `.env`. Інакше Microsoft відповість `AADSTS700025` («клієнт публічний, секрет не надсилати»).
+3. Якщо при вході Microsoft відповідає `AADSTS7000218` («потрібен client_secret»), увімкнути Authentication → Advanced settings → **Allow public client flows**. Документація Microsoft суперечить сама собі щодо того, чи потрібне це для входу з PKCE: одна сторінка радить увімкнути, якщо є redirect URI, інша — тримати вимкненим, крім device code, ROPC та подібних.
+**Що не перевірено на справжніх серверах:**
+- Google називає `client_secret` для desktop-клієнта необов'язковим, а чи приймає шлях після `localhost:порт`, не пише. Якщо буде `client_secret is missing` або `redirect_uri_mismatch`, вирішимо окремо: секрет desktop-клієнта Google сам вважає несекретним («Desktop apps are public clients and cannot keep secrets confidential»), а шлях можна змінити на `/`.
+- Перевірка — за чеклістом CL-059.

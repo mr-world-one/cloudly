@@ -5,6 +5,25 @@ const { TokenStore } = require('../services/token-store.js');
 const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
 const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
 
+// A Google client of type "Desktop app" is a public client and needs no secret (CL-012), but
+// google-auth-library still sends an empty client_secret= with every token request (code
+// exchange and refresh). Leave the empty parameter out, as RFC 6749 3.2 says it means nothing.
+function omitEmptyClientSecret(client) {
+    const transporter = client.transporter;
+    const tokenUrl = client.endpoints.oauth2TokenUrl.toString();
+    const request = transporter.request.bind(transporter);
+    transporter.request = function (opts, ...rest) {
+        if (opts && String(opts.url) === tokenUrl && typeof opts.data === 'string') {
+            const form = new URLSearchParams(opts.data);
+            if (form.has('client_secret') && !form.get('client_secret')) {
+                form.delete('client_secret');
+                opts = { ...opts, data: form.toString() };
+            }
+        }
+        return request(opts, ...rest);
+    };
+}
+
 const GOOGLE_EXPORT_MAP = {
     'application/vnd.google-apps.document': [
         { mimeType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', ext: '.docx' },
@@ -84,14 +103,16 @@ class GoogleProvider extends CloudProvider {
 
         this.oauth2 = new OAuth2Client({
             clientId: this.clientId,
-            clientSecret: this.clientSecret,
+            clientSecret: this.clientSecret || undefined,
             redirectUri: this.redirectUri
         });
+        if (!this.clientSecret) omitEmptyClientSecret(this.oauth2);
     }
 
     _ensureConfigured() {
-        if (!this.clientId || !this.clientSecret || !this.redirectUri) {
-            throw new Error('Google OAuth is not configured (GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET/GOOGLE_REDIRECT_URI)');
+        // No secret is needed: the installed app is a public client with PKCE (CL-012).
+        if (!this.clientId || !this.redirectUri) {
+            throw new Error('Google OAuth is not configured (GOOGLE_CLIENT_ID/GOOGLE_REDIRECT_URI)');
         }
     }
 

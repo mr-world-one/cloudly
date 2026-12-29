@@ -39,20 +39,22 @@
       "output": "dist"
     },
     "files": [
-      "**/*",
-      "!dist/**",
-      "!**/*.map",
-      "!**/.env",
-      "!**/.env.*",
-      "!**/node_modules/.cache/**"
+      "main.js",
+      "preload.js",
+      "assets/**",
+      "providers/**",
+      "renderer/**",
+      "services/**"
     ],
     "extraResources": [
       {
-        "from": "config.json",
-        "to": "config.json"
+        "from": "build-gen/oauth-clients.json",
+        "to": "oauth-clients.json"
       }
     ],
     "asar": true,
+    "beforePack": "scripts/before-pack.js",
+    "afterPack": "scripts/after-pack.js",
     "win": {
       "icon": "assets/icon.ico",
       "target": [

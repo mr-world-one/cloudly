@@ -37,10 +37,10 @@ function loadConfig() {
     const local = readJsonIfExists(path.join(cwd, 'config.json'));
     if (local) return local;
 
-    // 3) config.json placed into resources by electron-builder extraResources
-    //    In packaged apps, extraResources go to: process.resourcesPath/config.json
+    // 3) the public OAuth settings of an installed app: client IDs, redirect URIs, tenant,
+    //    scopes, port; no secrets (CL-012). The build writes them into resources.
     try {
-        const fromResources = readJsonIfExists(path.join(process.resourcesPath || '', 'config.json'));
+        const fromResources = readJsonIfExists(process.resourcesPath ? path.join(process.resourcesPath, 'oauth-clients.json') : null);
         if (fromResources) return fromResources;
     } catch {
         // ignore
