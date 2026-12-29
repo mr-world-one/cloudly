@@ -22,8 +22,9 @@ _(порожньо)_
 ### P1
 - [ ] **CL-059** · test — Ручна перевірка фіксів на справжніх акаунтах Google і OneDrive (чекліст)
 - [ ] **CL-011** · security — Токени зберігаються відкритим текстом
-- [ ] **CL-013** · security — Electron 25 більше не підтримується, треба оновити
 - [ ] **CL-014** · security — IPC-обробники довіряють даним з renderer (довільні шляхи до файлів)
+- [ ] **CL-071** · security — У зібраному застосунку ввімкнені fuses Electron за замовчуванням: `Cloudly.exe` з `ELECTRON_RUN_AS_NODE=1` працює як звичайний Node
+- [ ] **CL-069** · security — `npm audit`: 35 вразливостей у залежностях, з них у production 13 (1 critical `cross-spawn`, 3 high)
 - [ ] **CL-018** · bug — Папки з понад 200 елементами обрізаються (немає пагінації)
 - [ ] **CL-019** · bug — Drag&drop завантаження: немає IPC-обробника `upload-local-paths`
 - [ ] **CL-020** · bug — Файли завжди завантажуються в корінь, а не в поточну папку
@@ -71,6 +72,7 @@ _(порожньо)_
 
 ### P3
 - [ ] **CL-066** · ux — Видалене лежить у кошиках хмар, але Cloudly не показує кошик і не вміє відновлювати
+- [ ] **CL-070** · ux — Непідключений диск: відкриття і кожне оновлення списку показують модальний alert «not connected» замість підказки з кнопкою «Підключити»
 - [ ] **CL-067** · ux — Невдалий вхід (скасовано, прострочено, помилка обміну коду) видно лише в браузері, застосунок одразу пише «Готово»
 - [ ] **CL-065** · ux — Проблема з `disks.json` (зіпсований чи нечитабельний файл) потрапляє лише в лог, користувач бачить інший список без пояснення
 - [ ] **CL-063** · bug — `iAlert`/`iConfirm` вдруге форматують готовий текст: `{N}` в іменах файлів і аліасах зникає з діалогів
@@ -93,7 +95,8 @@ _(порожньо)_
 - [x] **CL-008** · bug — Видалення в Google незворотне, оминає кошик · 2026-12-28 · `e5785e3`
 - [x] **CL-009** · security — XSS через назву файлу (`innerHTML`), CSP немає, це веде до запуску довільного коду · 2026-12-28 · `85ea5d5`
 - [x] **CL-010** · security — OAuth `state` не перевіряється: CSRF при вході дає змогу підключити акаунт зловмисника · 2026-12-28 · `a83bdfb`
-- [x] **CL-012** · security — Справжні client secret зашиті в інсталятор · 2026-12-28 · _не закомічено_
+- [x] **CL-012** · security — Справжні client secret зашиті в інсталятор · 2026-12-28 · `58fec24`
+- [x] **CL-013** · security — Electron 25 більше не підтримується, треба оновити · 2026-12-28 · _не закомічено_
 
 ---
 
@@ -302,6 +305,8 @@ Refresh-токени з повним доступом до Drive лежать у
 
 **Додатково (2026-12-28):** `TokenStore.write` пише файл напряму (`writeFileSync`), не атомарно. Якщо застосунок упаде посеред запису, лишиться обрізаний JSON, і диск перестане працювати з незрозумілою помилкою. Під час переробки писати через тимчасовий файл і `rename`, як у `disk-store.js`. **Не міняти назви файлів** `<provider>__<diskId>.json`: за ними CL-006 відновлює диски (`TokenStore.listAccountKeys`).
 
+В Electron 45 синхронні `safeStorage.isEncryptionAvailable/encryptString/decryptString` застаріли, а в 46 їх приберуть: брати асинхронні `isAsyncEncryptionAvailable`, `encryptStringAsync` і `decryptStringAsync`.
+
 ### CL-012 — Секрети в інсталяторі
 **security · P0** · `package.json` (`build.extraResources`), `config.json` → `dist/win-unpacked/resources/config.json`
 Справжні client secret Google і Microsoft потрапляють у кожну збірку.
@@ -332,6 +337,36 @@ Refresh-токени з повним доступом до Drive лежать у
 ### CL-013 — Оновити Electron
 **security · P1** · `package.json` (electron 25.9.8)
 Electron 25 не підтримується з кінця 2023 року. Breaking change, який нас зачепить: `File.path` прибрали в Electron 32, тому для drop (`renderer/app.js:1858`) потрібен `webUtils.getPathForFile` у preload.
+**Зроблено:**
+- **Electron 25.9.8 → 45.8.2** (Node 18.15 → 24.24, Chromium 114 → 156). 45 — остання стабільна версія (18.12.2026), а підтримуються три останні мажорні: 43, 44 і 45. electron-builder 26.8.1 лишився: збірка з Electron 45 проходить.
+- Breaking changes 26…45 за офіційним списком звірено з усім API, яке використовує застосунок. Нас зачепили два:
+  - **`File.path` прибрали (32).** На Electron 45 зі старим кодом файл, перетягнутий у список, мовчки нікуди не йшов. Тепер preload сам бере шлях через `webUtils.getPathForFile` (`window.api.uploadDroppedFiles(disk, folderId, files)`), а сторінка передає лише об'єкти `File`. Сирий `window.api.uploadLocalPaths(шляхи)` прибрано: сторінка більше не може передати в main довільний рядок як шлях. Шлях є лише у файлу, який користувач справді перетягнув; для `File`, створеного скриптом, це `''`. Обробника `upload-local-paths` у main досі немає (→ CL-019).
+  - **Діалоги без `defaultPath` відкриваються в «Завантаженнях» (43)**, а не в останній папці. Діалог вибору файлу для завантаження тепер сам відкривається в папці, з якої востаннє вибирали файл (`userData/dialog-state.json`, діє й після перезапуску). Діалоги «Зберегти як» і раніше отримували явний шлях у «Завантаження».
+  - Решта нас не зачіпає: preload вантажить лише `electron`; `safeStorage`, `clipboard` з main, `protocol`, `BrowserView`, `console-message` і `File` деінде не використовуються.
+- Попутно: npm-пакет `electron` з версії 42 качає бінарник не під час `npm install`, а при першому запуску (`npx electron`, `npm start`). electron-builder качає свою копію сам.
+- **Перевірено:**
+  - **Smoke-тест справжнього застосунку в справжньому Electron**: справжні `main.js`, preload і рендерер, вікно приховане, userData тимчасові, конфіг підставний, мережу заблоковано. Що перевіряє:
+    - вікно, сторінка, preload і `window.api` працюють, а Node на сторінці немає;
+    - IPC працює, диски показано;
+    - вхід (CL-010): порт закритий на старті, відкривається на «Підключити» і закривається після «Відключити»;
+    - перетягування справжнього файлу з диска (CDP `DOM.setFileInputFiles` + `drop` на `#items-panel`) доходить до main зі справжнім шляхом у вибраний диск;
+    - у консолі немає помилок і порушень CSP.
+  - Результати smoke-тесту:
+
+    | | Перетягнутий файл доходить до main | Сирий шлях зі сторінки |
+    |---|---|---|
+    | Electron 25, код до CL-013 | так, через `File.path` | можна |
+    | Electron 45, код до CL-013 | **ні, нічого не надсилається** | можна |
+    | Electron 45, новий код | так, через `webUtils` | неможливо |
+
+    Решта перевірок (вікно, preload, IPC, вхід, консоль) проходить в усіх трьох прогонах.
+  - `test-cl013`: діалог відкривається в останній папці, і після перезапуску теж. Скасування папку не змінює. Зниклу папку не пропонує. Зіпсований файл стану ігнорує. На коді до CL-013 6 FAIL.
+  - GUI-тест CL-009 (X1–X6, CSP і ворожі назви) на Electron 45: ALL PASS.
+  - Справжня збірка `electron-builder --dir` (`test-cl012-build`): ALL PASS. Зібраний `Cloudly.exe` працює на Electron 45.8.2 / Node 24.24.0, секретів у збірці немає.
+  - Повна регресія: усі 15 наборів на Node 22 і Electron 45 (`ELECTRON_RUN_AS_NODE`) ALL PASS, прихованих падінь 0.
+- **Обмеження:**
+  - справжнє перетягування з Провідника, трей і діалоги руками не перевіряв (→ CL-059);
+  - `npm audit` показав вразливості в залежностях (→ CL-069).
 
 ### CL-014 — Перевірка даних в IPC
 **security · P1** · `main.js:781`, `main.js:657`, усі `ipcMain.handle`
@@ -362,6 +397,7 @@ Electron 25 не підтримується з кінця 2023 року. Breakin
 ### CL-019 — Drag&drop завантаження
 **bug · P1** · `preload.js:45`, `renderer/app.js:1814-1862`, `main.js:1156-1262`
 Preload викликає `upload-local-paths`, але в main такого обробника немає, тож drop завжди падає. Функція `uploadLocalEntry` уже написана, але не підключена.
+Після CL-013 сторінка передає в preload файли (`window.api.uploadDroppedFiles`), а preload — шляхи, отримані через `webUtils.getPathForFile`. Обробник має прийняти `{ disk, folderId, filePaths }`, перевірити кожен шлях (існує, звичайний файл чи папка) і завантажити в `folderId`, а не в корінь (CL-020).
 **Як виправити:** додати обробник з job, прогресом і скасуванням, з валідацією (CL-014). Пов'язано з CL-033.
 
 ### CL-020 — Завантаження в поточну папку
@@ -567,6 +603,13 @@ README, LICENSE (у `package.json` вказано ISC, автор порожні
   - `npm run dist:win` проходить, у журналі є `no secrets in the build`; `dist/win-unpacked/resources` містить лише `app.asar` і `oauth-clients.json`;
   - встановлений застосунок підключає Google і OneDrive. Якщо Google відповідає `client_secret is missing` або `redirect_uri_mismatch`, а Microsoft — `AADSTS7000218` чи `AADSTS700025`, зберегти текст помилки (див. CL-068);
   - через годину після входу (коли закінчиться access token) файли в обох хмарах видно: оновлення токена без секрету працює.
+- після CL-013 (Electron 45):
+  - `npm start`: вікно, трей (клік показує і ховає вікно), закриття вікна ховає його в трей, меню трею працює;
+  - «Завантажити файл»: діалог відкривається в папці, з якої вибирали минулого разу, і після перезапуску теж;
+  - «Зберегти як» для файлу, ZIP і розподіленого файлу: діалог пропонує «Завантаження» з назвою файлу;
+  - перетягнути файл з вікна в Провідник (`startDrag`): файл з'являється;
+  - перетягнути файл з Провідника в список: після CL-019 він завантажується; до того — помилка про відсутній обробник, а не тиша;
+  - у DevTools немає помилок і попереджень про застарілі API.
 
 ### CL-060 — Таймаут аплоаду
 **bug · P2** · `main.js` (`uploadLocalStream`), `providers/*.provider.js`
@@ -621,3 +664,25 @@ README, LICENSE (у `package.json` вказано ISC, автор порожні
 **Що не перевірено на справжніх серверах:**
 - Google називає `client_secret` для desktop-клієнта необов'язковим, а чи приймає шлях після `localhost:порт`, не пише. Якщо буде `client_secret is missing` або `redirect_uri_mismatch`, вирішимо окремо: секрет desktop-клієнта Google сам вважає несекретним («Desktop apps are public clients and cannot keep secrets confidential»), а шлях можна змінити на `/`.
 - Перевірка — за чеклістом CL-059.
+
+### CL-069 — Вразливості в залежностях
+**security · P1** · `package.json`, `package-lock.json`
+`npm audit` (28.12.2026, після CL-013): 35 вразливостей — 2 critical, 18 high, 15 moderate. У production-залежностях, тобто в тому, що йде в інсталятор, 13:
+- critical `cross-spawn`;
+- high `brace-expansion`, `lodash`, `minimatch`;
+- moderate `archiver`, `archiver-utils`, `zip-stream`, `glob`, `googleapis`, `googleapis-common`, `gaxios`, `uuid`, `qs`.
+Решта в інструментах збірки: electron-builder і його `app-builder-lib`, `tar`, `@xmldom/xmldom`, `sharp`, `tmp` та інші.
+**Як виправити:**
+- спершу `npm audit fix` без `--force` (без мажорних оновлень) і повна регресія;
+- потім окремо мажорні: `archiver` 8, `googleapis` 191 (разом з google-auth-library), electron-builder 26.18+ і `sharp` 0.35. Для кожної — changelog і тести.
+- Також подумати про CL-032: невикористані `@microsoft/microsoft-graph-client` і `node-fetch` прибирають частину дерева залежностей.
+
+### CL-070 — Непідключений диск і alert
+**ux · P3** · `renderer/app.js` (`loadFolder`, `friendlyError`)
+Клік по диску без входу, як і кожне оновлення списку (наприклад, після перетягування файлу), показує модальний `alert` «Google Drive is not connected. Click Connect first.» і пише помилку в консоль. Помічено в smoke-тесті CL-013.
+**Як виправити:** у списку показувати «Диск не підключено» з кнопкою «Підключити» (`startAuth`), без alert і без помилки в консолі.
+
+### CL-071 — Fuses Electron
+**security · P2** · `package.json` (`build`), `scripts/after-pack.js`
+Після CL-013 зібраний `Cloudly.exe` з `ELECTRON_RUN_AS_NODE=1` виконує будь-який JS як Node (перевірено: `-p process.versions` → `45.8.2 node 24.24.0`). Будь-яка програма чи скрипт від імені користувача може запустити підписаний `Cloudly.exe` як інтерпретатор: обхід списків дозволених програм і чужий код під нашим підписом. Те саме з `--inspect` (`EnableNodeCliInspectArguments`) і `NODE_OPTIONS`.
+**Як виправити:** у `afterPack` через `@electron/fuses` вимкнути `RunAsNode`, `EnableNodeOptionsEnvironmentVariable`, `EnableNodeCliInspectArguments`. Увімкнути `EnableEmbeddedAsarIntegrityValidation` і `OnlyLoadAppFromAsar`. (`EnableCookieEncryption` — за бажанням: cookies ми не використовуємо.) Перевірка: зібраний exe з `ELECTRON_RUN_AS_NODE=1` і з `--inspect` не виконує код, а застосунок запускається як звичайно (smoke-тест на зібраному exe).

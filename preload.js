@@ -1,5 +1,5 @@
 // preload.js
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 console.log('preload loaded');
 
@@ -42,7 +42,13 @@ contextBridge.exposeInMainWorld('api', {
     },
 
     findDuplicates: (options) => ipcRenderer.invoke('find-duplicates', { options }),
-    uploadLocalPaths: (disk, folderId, filePaths) => ipcRenderer.invoke('upload-local-paths', { disk, folderId, filePaths }),
+    // Files dropped onto the window (CL-013). Electron 32 removed File.path; the path now comes
+    // from webUtils here, so the page hands over File objects and never a path of its own:
+    // only a file the user really dropped has one (a File made by script gives '').
+    uploadDroppedFiles: (disk, folderId, files) => {
+        const filePaths = Array.from(files || [], f => webUtils.getPathForFile(f)).filter(Boolean);
+        return ipcRenderer.invoke('upload-local-paths', { disk, folderId, filePaths });
+    },
 
     setDiskAlias: (diskId, alias) => ipcRenderer.invoke('set-disk-alias', { diskId, alias }),
     getDiskAliases: () => ipcRenderer.invoke('get-disk-aliases'),

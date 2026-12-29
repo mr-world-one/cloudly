@@ -1889,7 +1889,7 @@ document.addEventListener('DOMContentLoaded', () => {
         return { diskId: state.diskId, folderId: currentFolderId() || 'root' };
     }
 
-    async function handleLocalDrop(filePaths) {
+    async function handleLocalDrop(files) {
         const target = currentUploadTarget();
         if (!target) {
             iAlert(t('selectSpecificDrive'));
@@ -1898,7 +1898,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         try {
             setStatus(t('uploading'));
-            await window.api.uploadLocalPaths(target.diskId, target.folderId, filePaths);
+            await window.api.uploadDroppedFiles(target.diskId, target.folderId, files);
             await loadFolder();
             setStatus(t('ready'));
         } catch (e) {
@@ -1933,10 +1933,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
             const dt = e.dataTransfer;
             const files = dt && dt.files ? Array.from(dt.files) : [];
-            const paths = files.map(f => f && f.path).filter(Boolean);
-            if (paths.length === 0) return;
+            if (files.length === 0) return;
 
-            await handleLocalDrop(paths);
+            await handleLocalDrop(files);
         });
     }
 

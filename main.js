@@ -891,6 +891,30 @@ ipcMain.handle('disconnect', async (_, { providerId }) => {
     }
 });
 
+// Since Electron 43 a dialog without defaultPath opens in Downloads, not in the folder used
+// last (CL-013), so the app remembers the folder a file to upload was last picked from.
+function dialogStateFile() {
+    return path.join(app.getPath('userData'), 'dialog-state.json');
+}
+
+function lastUploadDir() {
+    try {
+        const state = JSON.parse(fs.readFileSync(dialogStateFile(), 'utf8'));
+        const dir = state && typeof state.lastUploadDir === 'string' ? state.lastUploadDir : '';
+        return dir && fs.statSync(dir).isDirectory() ? dir : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function rememberUploadDir(filePath) {
+    try {
+        fs.writeFileSync(dialogStateFile(), JSON.stringify({ lastUploadDir: path.dirname(filePath) }), 'utf8');
+    } catch (e) {
+        console.warn('[dialog] could not remember the upload folder', e && e.message);
+    }
+}
+
 ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
     const jobId = newJob();
 
@@ -899,9 +923,11 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
         let filePath = options.filePath || null;
 
         if (!filePath) {
+            const startDir = lastUploadDir();
             const pick = await dialog.showOpenDialog(win, {
                 title: uiText('selectFileToUpload'),
-                properties: ['openFile']
+                properties: ['openFile'],
+                ...(startDir ? { defaultPath: startDir } : {})
             });
 
             if (pick.canceled || !pick.filePaths || !pick.filePaths[0]) {
@@ -910,6 +936,7 @@ ipcMain.handle('upload-file-dialog', async (_, { disk, options = {} }) => {
             }
 
             filePath = pick.filePaths[0];
+            rememberUploadDir(filePath);
         }
 
         const stat = fs.statSync(filePath);
