@@ -7,7 +7,7 @@
     <!-- CL-009: only our own script files run; no inline scripts or event handlers, no network,
          no plugins, frames or forms. Inline styles stay allowed (style attributes are used). -->
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; manifest-src 'none'; base-uri 'none'; form-action 'none'">
-    <title>Cloud File Explorer</title>
+    <title>Cloudly</title>
     <link rel="stylesheet" href="styles.css">
 </head>
 <body>
@@ -99,7 +99,8 @@
 
     <footer class="app-footer">
         <div id="status-text" data-i18n="loading">Loading...</div>
-        <div class="muted" style="margin-left:auto;font-size:11px;" id="js-alive"> </div>
+        <!-- set by i18n.js once the page script runs; for diagnostics only, not shown (CL-100) -->
+        <div id="js-alive" hidden> </div>
     </footer>
 
     <script src="i18n.js" charset="UTF-8"></script>
