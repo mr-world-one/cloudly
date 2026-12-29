@@ -134,6 +134,7 @@ class GoogleProvider extends CloudProvider {
         // removed disk, or overwrite the newly connected account).
         this._authEpoch = 0;
         this.tokenTimeoutMs = 20000; // per try: google-auth-library tries a token request a few times
+        this.requestTimeoutMs = 20000; // per try of a call that is not a transfer, see _meta
 
         // accountKey identifies a specific connected account instance (e.g., google-1, google-2)
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
@@ -217,6 +218,14 @@ class GoogleProvider extends CloudProvider {
         throw err;
     }
 
+    // The options of a Drive call that is not a transfer (list, quota, metadata, rename, trash,
+    // new folder): it fails when there is no answer in time instead of hanging on a dead
+    // connection (CL-036). googleapis tries GET, PUT and DELETE again on 429, 5xx and network
+    // errors by itself; a timeout on a transfer would cut it, so transfers have watchdogs.
+    _meta(extra) {
+        return { timeout: this.requestTimeoutMs, ...extra };
+    }
+
     _drive() {
         return google.drive({ version: 'v3', auth: this._api.client });
     }
@@ -227,7 +236,7 @@ class GoogleProvider extends CloudProvider {
 
         try {
             const drive = this._drive();
-            const res = await drive.about.get({ fields: 'storageQuota' });
+            const res = await drive.about.get({ fields: 'storageQuota' }, this._meta());
             const q = res.data.storageQuota || {};
             const total = q.limit ? Number(q.limit) : undefined;
             const used = q.usage ? Number(q.usage) : undefined;
@@ -254,7 +263,7 @@ class GoogleProvider extends CloudProvider {
                 pageSize,
                 pageToken,
                 fields: 'nextPageToken, files(id,name,mimeType,modifiedTime,size,webViewLink)'
-            });
+            }, this._meta());
 
             const files = (res.data.files || []).map(f => {
                 const isFolder = f.mimeType === 'application/vnd.google-apps.folder';
@@ -290,7 +299,7 @@ class GoogleProvider extends CloudProvider {
             const metaRes = await drive.files.get({
                 fileId,
                 fields: 'id,name,mimeType'
-            });
+            }, this._meta());
 
             const name = metaRes.data.name;
             const mimeType = metaRes.data.mimeType || 'application/octet-stream';
@@ -351,7 +360,7 @@ class GoogleProvider extends CloudProvider {
             const meta = await drive.files.get({
                 fileId,
                 fields: 'id,name,mimeType,size'
-            }, { signal });
+            }, this._meta({ signal }));
 
             const originalName = meta.data.name || 'download';
             const originalMime = meta.data.mimeType || 'application/octet-stream';
@@ -478,7 +487,7 @@ class GoogleProvider extends CloudProvider {
                 fileId,
                 requestBody: { name: String(newName).trim() },
                 fields: 'id,name,modifiedTime'
-            });
+            }, this._meta());
 
             return {
                 id: res.data.id,
@@ -506,14 +515,14 @@ class GoogleProvider extends CloudProvider {
         try {
             const drive = this._drive();
             if (permanent) {
-                await drive.files.delete({ fileId });
+                await drive.files.delete({ fileId }, this._meta());
                 return true;
             }
             const res = await drive.files.update({
                 fileId,
                 requestBody: { trashed: true },
                 fields: 'id,trashed'
-            });
+            }, this._meta());
             if (!res || !res.data || res.data.trashed !== true) {
                 throw new Error(`Google Drive did not move ${fileId} to the trash`);
             }
@@ -601,7 +610,7 @@ class GoogleProvider extends CloudProvider {
                     parents: parentFolderId && parentFolderId !== 'root' ? [parentFolderId] : undefined
                 },
                 fields: 'id,name,mimeType,modifiedTime,webViewLink'
-            });
+            }, this._meta());
 
             return {
                 id: res.data.id,

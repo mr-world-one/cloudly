@@ -64,6 +64,7 @@ const FRAGMENT_ATTEMPTS = 5;
 // Graph docs: retry connection interruptions and 5xx with exponential backoff; 429 is
 // Graph's throttling answer and carries Retry-After.
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+const REQUEST_ATTEMPTS = 3; // a call that is not a transfer, see _graph
 
 function uploadError(code, message) {
     const err = new Error(`${code}: ${message}`);
@@ -173,6 +174,7 @@ class OneDriveProvider extends CloudProvider {
         // reconnect a disconnected or removed disk, or overwrite the newly connected account.
         this._authEpoch = 0;
         this.tokenTimeoutMs = 30000;
+        this.requestTimeoutMs = 30000; // a call that is not a transfer, see _graph
 
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
 
@@ -299,14 +301,46 @@ class OneDriveProvider extends CloudProvider {
         return toStore;
     }
 
+    // A Graph call that is not a transfer (list, quota, metadata, rename, delete, new folder),
+    // CL-036. It fails when there is no answer in requestTimeoutMs instead of hanging on a dead
+    // connection. A GET is tried again after a network error, 5xx or 429; any other request
+    // only after 429 (Graph did nothing), since a change may have been made already. The wait
+    // is Retry-After when Graph gives it. A transfer has its own watchdog and is not sent here.
+    async _graph(url, { method = 'GET', body, signal } = {}) {
+        for (let attempt = 1; ; attempt++) {
+            const accessToken = await this._getAccessToken();
+            const headers = { Authorization: `Bearer ${accessToken}` };
+            if (body !== undefined) headers['Content-Type'] = 'application/json';
+            const timeout = AbortSignal.timeout(this.requestTimeoutMs);
+            let resp = null;
+            let failure = null;
+            try {
+                resp = await fetchFn(url, {
+                    method,
+                    headers,
+                    body: body === undefined ? undefined : JSON.stringify(body),
+                    signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+                });
+            } catch (e) {
+                failure = e;
+            }
+            // No answer in time: another try would most likely wait as long again.
+            const final = (signal && signal.aborted) || timeout.aborted || attempt >= REQUEST_ATTEMPTS;
+            const again = resp ? (resp.status === 429 || (method === 'GET' && RETRYABLE_STATUS.has(resp.status))) : method === 'GET';
+            if (final || !again) {
+                if (failure) throw failure;
+                return resp;
+            }
+            const asked = resp ? parseRetryAfter(resp.headers.get('retry-after')) : NaN;
+            if (resp) await resp.arrayBuffer().catch(() => { /* the answer is not used */ });
+            await abortableSleep(Math.min(Number.isFinite(asked) ? asked : 1000 * 2 ** (attempt - 1), 30000), signal);
+        }
+    }
+
     async getQuota() {
         this._ensureConfigured();
-        const accessToken = await this._getAccessToken();
 
-        const url = 'https://graph.microsoft.com/v1.0/me/drive';
-        const resp = await fetchFn(url, {
-            headers: { Authorization: `Bearer ${accessToken}` }
-        });
+        const resp = await this._graph('https://graph.microsoft.com/v1.0/me/drive');
 
         if (!resp.ok) {
             const text = await resp.text();
@@ -323,7 +357,6 @@ class OneDriveProvider extends CloudProvider {
 
     async listFiles(folderId = 'root', options = {}) {
         this._ensureConfigured();
-        const accessToken = await this._getAccessToken();
 
         const top = Number(options.pageSize || 50);
         const skipToken = options.pageToken || null;
@@ -338,9 +371,7 @@ class OneDriveProvider extends CloudProvider {
             url = `${base}?$top=${top}`;
         }
 
-        const resp = await fetchFn(url, {
-            headers: { Authorization: `Bearer ${accessToken}` }
-        });
+        const resp = await this._graph(url);
 
         if (!resp.ok) {
             const text = await resp.text();
@@ -369,12 +400,9 @@ class OneDriveProvider extends CloudProvider {
 
     async download(fileId) {
         this._ensureConfigured();
-        const accessToken = await this._getAccessToken();
 
         const metaUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}?$select=id,name,file`;
-        const metaResp = await fetchFn(metaUrl, {
-            headers: { Authorization: `Bearer ${accessToken}` }
-        });
+        const metaResp = await this._graph(metaUrl);
         if (!metaResp.ok) {
             const text = await metaResp.text();
             throw new Error(`Graph metadata failed: ${metaResp.status} ${text}`);
@@ -384,6 +412,7 @@ class OneDriveProvider extends CloudProvider {
         const mimeType = meta.file && meta.file.mimeType ? meta.file.mimeType : 'application/octet-stream';
 
         const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}/content`;
+        const accessToken = await this._getAccessToken();
         const fileResp = await fetchFn(contentUrl, {
             headers: { Authorization: `Bearer ${accessToken}` }
         });
@@ -401,13 +430,9 @@ class OneDriveProvider extends CloudProvider {
 
     async downloadStream(fileId, { signal } = {}) {
         this._ensureConfigured();
-        const accessToken = await this._getAccessToken();
 
         const metaUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}?$select=id,name,file,size`;
-        const metaResp = await fetchFn(metaUrl, {
-            headers: { Authorization: `Bearer ${accessToken}` },
-            signal
-        });
+        const metaResp = await this._graph(metaUrl, { signal });
         if (!metaResp.ok) {
             const text = await metaResp.text();
             throw new Error(`Graph metadata failed: ${metaResp.status} ${text}`);
@@ -418,6 +443,7 @@ class OneDriveProvider extends CloudProvider {
         const size = typeof meta.size === 'number' ? meta.size : undefined;
 
         const contentUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}/content`;
+        const accessToken = await this._getAccessToken();
         const fileResp = await fetchFn(contentUrl, {
             headers: { Authorization: `Bearer ${accessToken}` },
             signal
@@ -642,19 +668,11 @@ class OneDriveProvider extends CloudProvider {
 
     async rename(fileId, newName) {
         this._ensureConfigured();
-        const accessToken = await this._getAccessToken();
 
         if (!newName || !String(newName).trim()) throw new Error('New name is required');
 
         const url = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}`;
-        const resp = await fetchFn(url, {
-            method: 'PATCH',
-            headers: {
-                Authorization: `Bearer ${accessToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ name: String(newName).trim() })
-        });
+        const resp = await this._graph(url, { method: 'PATCH', body: { name: String(newName).trim() } });
 
         if (!resp.ok) {
             const text = await resp.text();
@@ -755,13 +773,9 @@ class OneDriveProvider extends CloudProvider {
     // upload also go to the recycle bin.
     async deleteFile(fileId, { permanent = false } = {}) { // eslint-disable-line no-unused-vars
         this._ensureConfigured();
-        const accessToken = await this._getAccessToken();
 
         const url = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}`;
-        const resp = await fetchFn(url, {
-            method: 'DELETE',
-            headers: { Authorization: `Bearer ${accessToken}` }
-        });
+        const resp = await this._graph(url, { method: 'DELETE' });
 
         if (resp.status === 204) return true;
         if (!resp.ok) {
@@ -773,7 +787,6 @@ class OneDriveProvider extends CloudProvider {
 
     async createFolder(parentFolderId = 'root', name) {
         this._ensureConfigured();
-        const accessToken = await this._getAccessToken();
 
         const folderName = (name || '').toString().trim();
         if (!folderName) throw new Error('Folder name is required');
@@ -782,17 +795,9 @@ class OneDriveProvider extends CloudProvider {
             ? 'https://graph.microsoft.com/v1.0/me/drive/root/children'
             : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(parentFolderId)}/children`;
 
-        const resp = await fetchFn(base, {
+        const resp = await this._graph(base, {
             method: 'POST',
-            headers: {
-                Authorization: `Bearer ${accessToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({
-                name: folderName,
-                folder: {},
-                '@microsoft.graph.conflictBehavior': 'rename'
-            })
+            body: { name: folderName, folder: {}, '@microsoft.graph.conflictBehavior': 'rename' }
         });
 
         if (!resp.ok) {
