@@ -31,6 +31,7 @@ contextBridge.exposeInMainWorld('api', {
     renameItem: (disk, itemId, newName) => ipcRenderer.invoke('rename-item', { disk, itemId, newName }),
     renameDistributed: (disk, manifestFileId, newName) => ipcRenderer.invoke('rename-distributed', { disk, manifestFileId, newName }),
     getProviders: () => ipcRenderer.invoke('get-providers'),
+    setLanguage: (lang) => ipcRenderer.invoke('set-language', { lang }),
     addDisk: (providerId, position) => ipcRenderer.invoke('add-disk', { providerId, position }),
     removeDisk: (diskId) => ipcRenderer.invoke('remove-disk', { diskId }),
 

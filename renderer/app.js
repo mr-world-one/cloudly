@@ -93,9 +93,18 @@ document.addEventListener('DOMContentLoaded', () => {
         if (window.i18n && typeof window.i18n.applyI18nToDom === 'function') window.i18n.applyI18nToDom();
         if (btnLang) btnLang.textContent = (lang === 'uk') ? 'ENG' : 'UKR';
 
+        tellMainLanguage(lang);
+
         // update dynamic labels after language switch
         try { if (itemsPath) itemsPath.textContent = currentPathLabel(); } catch { /* ignore */ }
         try { buildHeaderMenus(); } catch { /* ignore */ }
+    }
+
+    // The native dialogs and the tray menu of main speak the language of the page (CL-026).
+    function tellMainLanguage(lang) {
+        if (window.api && typeof window.api.setLanguage === 'function') {
+            window.api.setLanguage(lang === 'uk' ? 'uk' : 'en').catch(() => { /* English stays */ });
+        }
     }
 
     // initialize lang button label
@@ -103,6 +112,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const lang = getUiLang();
         btnLang.textContent = (lang === 'uk') ? 'ENG' : 'UKR';
     }
+    tellMainLanguage(getUiLang());
 
     // === Перемикач мови ===
     if (btnLang) {

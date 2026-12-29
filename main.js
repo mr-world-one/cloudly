@@ -417,14 +417,8 @@ function createTray() {
         return;
     }
     tray = new Tray(image);
-
-    const menu = Menu.buildFromTemplate([
-        { label: "Open", click: () => win.show() },
-        { label: "Exit", click: () => exitApp() }
-    ]);
-
-    tray.setToolTip("Cloudly");
-    tray.setContextMenu(menu);
+    tray.setToolTip('Cloudly');
+    updateTrayMenu();
 
     tray.on("click", () => {
         win.isVisible() ? win.hide() : win.show();
@@ -1440,11 +1434,47 @@ ipc.handle('find-duplicates', { options: f.optional(f.object({ mode: f.optional(
     }
 });
 
-// Minimal UI text fallback for native dialogs running in main.
-// Renderer has full i18n; here we just avoid crashes.
+// The texts of the native dialogs and the tray menu, in the language of the page, which tells
+// main when it starts and when the user switches (CL-026).
+const UI_TEXT = {
+    en: {
+        saveFileTitle: 'Save file',
+        saveDistributedTitle: 'Save file',
+        saveFolderZipTitle: 'Save folder as ZIP',
+        selectFileToUpload: 'Choose a file to upload to the cloud',
+        save: 'Save',
+        trayOpen: 'Open Cloudly',
+        trayExit: 'Exit'
+    },
+    uk: {
+        saveFileTitle: 'Зберегти файл',
+        saveDistributedTitle: 'Зберегти файл',
+        saveFolderZipTitle: 'Зберегти папку як ZIP',
+        selectFileToUpload: 'Виберіть файл, щоб завантажити його в хмару',
+        save: 'Зберегти',
+        trayOpen: 'Відкрити Cloudly',
+        trayExit: 'Вийти'
+    }
+};
+let uiLang = 'en';
+
 function uiText(key) {
-    return String(key || '');
+    return UI_TEXT[uiLang][key] || UI_TEXT.en[key] || String(key || '');
 }
+
+function updateTrayMenu() {
+    if (!tray) return;
+    tray.setContextMenu(Menu.buildFromTemplate([
+        { label: uiText('trayOpen'), click: () => win.show() },
+        { label: uiText('trayExit'), click: () => exitApp() }
+    ]));
+}
+
+ipc.handle('set-language', { lang: f.oneOf(['en', 'uk']) }, (_, { lang }) => {
+    uiLang = lang;
+    updateTrayMenu();
+    return { ok: true };
+});
 
 // === Files and folders dropped onto the window (CL-019) ===
 // The paths come from webUtils in the preload, so they are only what the user really dropped
