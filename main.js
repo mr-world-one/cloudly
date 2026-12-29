@@ -7,7 +7,7 @@ const dotenv = require('dotenv');
 const archiver = require('archiver');
 const { pipeline, finished } = require('stream/promises');
 const { once } = require('events');
-const { Transform } = require('stream');
+const { Readable, Transform } = require('stream');
 const sanitizeFilename = require('sanitize-filename');
 const mime = require('mime-types');
 
@@ -680,6 +680,18 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
             idx++;
             const display = f.relPath || f.name || 'file';
             sendProgress({ jobId, label: `I18N:transfer.adding/${display}`, fileIndex: idx, totalFiles, done: false });
+
+            if (f.isDistributed) {
+                // The file itself, rebuilt from its parts as archiver reads it, not its manifest
+                // (CL-083). Each part's download stops on cancel or once the ZIP has failed.
+                const manifest = await vfs.loadManifestByFileId(disk, f.id);
+                const parts = Readable.from(vfs.distributedChunks(manifest, { isCanceled: () => isJobCanceled(jobId) || !!zipError }));
+                const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${display}`, totalBytes: manifest.size });
+                const entryDone = once(archive, 'entry');
+                archive.append(chainStreams(parts, prog, failZip), { name: safeZipPath(f.relPath) });
+                await Promise.race([entryDone, done]);
+                continue;
+            }
 
             const dl = await openDownload(disk, f.id, jobId, display);
             try {

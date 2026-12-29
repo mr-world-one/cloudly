@@ -11,6 +11,9 @@ const { DiskStore, parseDiskId } = require('./disk-store.js');
 const { assertItemId } = require('./ids.js');
 const { uploadSizeMismatch } = require('./upload-request.js');
 
+// The largest part of a distributed file; parts have never been larger.
+const MAX_PART_BYTES = 32 * 1024 * 1024;
+
 class VirtualFS {
     // diskStorePath: where the disk list is kept between launches (CL-006); without it the
     //   list lives in memory only. tokenStore: the TokenStore the disk adapters share; it is
@@ -225,7 +228,9 @@ class VirtualFS {
 
     async listFolderTree(disk, folderId, options = {}) {
         // Returns a flat list of files under folderId with relative path.
-        // [{ id, name, relPath, mimeType, size, modifiedTime }]
+        // [{ id, name, relPath, mimeType, size, modifiedTime, isDistributed? }]
+        // A distributed file is one entry under the name the user sees, its id that of its
+        // manifest (isDistributed: true); its parts are not files of their own (CL-083).
         const maxItems = Number(options.maxItems || 5000);
 
         const rootName = (options.rootName || 'folder').toString();
@@ -257,13 +262,17 @@ class VirtualFS {
                 if (it.type === 'folder') {
                     await walk(it.id, pathJoin(prefix, it.name || 'folder'));
                 } else if (it.type === 'file') {
+                    if (names.isPartName(it.name)) continue;
+                    const distributed = names.isManifestName(it.name);
+                    const name = distributed ? names.displayNameFromManifestName(it.name) : it.name;
                     out.push({
                         id: it.id,
-                        name: it.name,
+                        name,
                         mimeType: it.mimeType,
                         size: it.size,
                         modifiedTime: it.modifiedTime,
-                        relPath: pathJoin(prefix, it.name || 'file')
+                        relPath: pathJoin(prefix, name || 'file'),
+                        ...(distributed ? { isDistributed: true } : {})
                     });
                 }
             }
@@ -444,7 +453,7 @@ class VirtualFS {
 
         const objectId = crypto.randomUUID();
 
-        const MAX_CHUNK = 32 * 1024 * 1024;
+        const MAX_CHUNK = MAX_PART_BYTES;
         const MIN_CHUNK = 256 * 1024; 
 
         // Parts go only to disks whose free space could be read (CL-074). If those cannot hold
@@ -788,26 +797,7 @@ class VirtualFS {
             for (const ch of chunks) {
                 if (shouldCancel()) throw new Error('CANCELED');
                 if (onChunk) onChunk(ch);
-
-                const failures = [];
-                let ok = false;
-                for (const r of ch.replicas) {
-                    if (!r || !r.diskId || !r.providerFileId) continue;
-                    try {
-                        await this._writeChunkReplicaAt(fh, ch, r, shouldCancel);
-                        ok = true;
-                        break;
-                    } catch (e) {
-                        // Cancel and local disk errors (e.g. ENOSPC) are not the replica's fault:
-                        // trying the next replica would only download the same bytes again.
-                        if (e && (e.message === 'CANCELED' || e.code === 'LOCAL_WRITE_FAILED')) throw e;
-                        failures.push(`${r.diskId}: ${e && e.message ? e.message : e}`);
-                    }
-                }
-
-                if (!ok) {
-                    throw new Error(`CHUNK_MISSING: Chunk ${ch.idx + 1} could not be downloaded. It may have been deleted from the cloud. Details: ${failures.join('; ')}`);
-                }
+                await this._fetchChunk(ch, shouldCancel, (buf, at) => writeAt(fh, buf, ch.start + at));
             }
 
             const st = await fh.stat();
@@ -828,8 +818,44 @@ class VirtualFS {
         }
     }
 
-    async _writeChunkReplicaAt(fh, ch, replica, shouldCancel) {
-        // Downloads one replica of a chunk into fh at [ch.start, ch.end]; throws unless the
+    // The bytes of a distributed file in order, one verified chunk at a time, for a consumer that
+    // takes a stream, such as a ZIP entry (CL-083). A chunk is held in memory until its size and
+    // hash are checked, so no bad byte is ever given out; a part is at most MAX_PART_BYTES.
+    async *distributedChunks(manifest, { isCanceled } = {}) {
+        const chunks = validateManifestLayout(manifest);
+        const big = chunks.find(ch => ch.size > MAX_PART_BYTES);
+        if (big) throw new Error(`MANIFEST_INVALID: chunk ${big.idx} is larger than ${MAX_PART_BYTES} bytes`);
+        const shouldCancel = typeof isCanceled === 'function' ? isCanceled : () => false;
+        for (const ch of chunks) {
+            if (shouldCancel()) throw new Error('CANCELED');
+            const out = Buffer.allocUnsafe(ch.size);
+            await this._fetchChunk(ch, shouldCancel, (buf, at) => { buf.copy(out, at); });
+            yield out;
+        }
+    }
+
+    // Gets chunk `ch` from the first of its replicas that gives it whole: write(buf, at) puts
+    // bytes at offset `at` of the chunk, and a replica that turns out bad midway is overwritten
+    // by the next one in full. Throws CHUNK_MISSING if none does.
+    async _fetchChunk(ch, shouldCancel, write) {
+        const failures = [];
+        for (const r of ch.replicas) {
+            if (!r || !r.diskId || !r.providerFileId) continue;
+            try {
+                await this._fetchChunkReplica(ch, r, shouldCancel, write);
+                return;
+            } catch (e) {
+                // Cancel and local disk errors (e.g. ENOSPC) are not the replica's fault:
+                // trying the next replica would only download the same bytes again.
+                if (e && (e.message === 'CANCELED' || e.code === 'LOCAL_WRITE_FAILED')) throw e;
+                failures.push(`${r.diskId}: ${e && e.message ? e.message : e}`);
+            }
+        }
+        throw new Error(`CHUNK_MISSING: Chunk ${ch.idx + 1} could not be downloaded. It may have been deleted from the cloud. Details: ${failures.join('; ')}`);
+    }
+
+    async _fetchChunkReplica(ch, replica, shouldCancel, write) {
+        // Downloads one replica of a chunk and hands its bytes to write(); throws unless the
         // replica has exactly ch.size bytes and (when recorded) the expected sha256.
         // The watchdog makes cancel prompt and turns a dead connection (no data for
         // stallTimeoutMs, including while waiting for response headers) into an error, so
@@ -863,20 +889,8 @@ class VirtualFS {
                 }
 
                 hasher.update(buf);
-                let off = 0;
-                while (off < buf.length) {
-                    let bytesWritten;
-                    try {
-                        ({ bytesWritten } = await fh.write(buf, off, buf.length - off, ch.start + received + off));
-                    } catch (e) {
-                        const err = new Error(`LOCAL_WRITE_FAILED: ${e && e.message ? e.message : e}`);
-                        err.code = 'LOCAL_WRITE_FAILED';
-                        err.cause = e;
-                        throw err;
-                    }
-                    off += bytesWritten;
-                    wd.touch();
-                }
+                await write(buf, received);
+                wd.touch();
                 received += buf.length;
             }
         } catch (e) {
@@ -1223,6 +1237,24 @@ async function streamToBuffer(stream, expectedBytes) {
 
 function errMessage(e) {
     return e && e.message ? e.message : String(e);
+}
+
+// Writes all of buf at `position` of an open file. A failure is the local disk's (e.g. ENOSPC),
+// not the replica's: LOCAL_WRITE_FAILED.
+async function writeAt(fh, buf, position) {
+    let off = 0;
+    while (off < buf.length) {
+        let bytesWritten;
+        try {
+            ({ bytesWritten } = await fh.write(buf, off, buf.length - off, position + off));
+        } catch (e) {
+            const err = new Error(`LOCAL_WRITE_FAILED: ${e && e.message ? e.message : e}`);
+            err.code = 'LOCAL_WRITE_FAILED';
+            err.cause = e;
+            throw err;
+        }
+        off += bytesWritten;
+    }
 }
 
 // Whether `copies` copies of a file fit on disks with these free bytes. The copies of a part
