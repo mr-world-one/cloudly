@@ -34,19 +34,25 @@ async function* watchedSlices(stream, watchdog, size, onEnd) {
     onEnd();
 }
 
-// A Google client of type "Desktop app" is a public client and needs no secret (CL-012), but
-// google-auth-library still sends an empty client_secret= with every token request (code
-// exchange and refresh). Leave the empty parameter out, as RFC 6749 3.2 says it means nothing.
-function omitEmptyClientSecret(client) {
+// The token requests of a client (code exchange, refresh). They get a timeout of their own,
+// timeoutMs(), so one that gets no answer does not hold every request of the disk (CL-036);
+// a timeout on the transporter would cut uploads too. A Google client of type "Desktop app"
+// is a public client and needs no secret (CL-012), but google-auth-library still sends an
+// empty client_secret= with every token request; omitSecret leaves it out, as RFC 6749 3.2
+// says it means nothing.
+function tuneTokenRequests(client, omitSecret, timeoutMs) {
     const transporter = client.transporter;
     const tokenUrl = client.endpoints.oauth2TokenUrl.toString();
     const request = transporter.request.bind(transporter);
     transporter.request = function (opts, ...rest) {
-        if (opts && String(opts.url) === tokenUrl && typeof opts.data === 'string') {
-            const form = new URLSearchParams(opts.data);
-            if (form.has('client_secret') && !form.get('client_secret')) {
-                form.delete('client_secret');
-                opts = { ...opts, data: form.toString() };
+        if (opts && String(opts.url) === tokenUrl) {
+            opts = { timeout: timeoutMs(), ...opts };
+            if (omitSecret && typeof opts.data === 'string') {
+                const form = new URLSearchParams(opts.data);
+                if (form.has('client_secret') && !form.get('client_secret')) {
+                    form.delete('client_secret');
+                    opts.data = form.toString();
+                }
             }
         }
         return request(opts, ...rest);
@@ -127,6 +133,7 @@ class GoogleProvider extends CloudProvider {
         // before must not save its token afterwards (it would reconnect a disconnected or
         // removed disk, or overwrite the newly connected account).
         this._authEpoch = 0;
+        this.tokenTimeoutMs = 20000; // per try: google-auth-library tries a token request a few times
 
         // accountKey identifies a specific connected account instance (e.g., google-1, google-2)
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
@@ -144,12 +151,21 @@ class GoogleProvider extends CloudProvider {
             .map(s => s.trim())
             .filter(Boolean);
 
-        this.oauth2 = new OAuth2Client({
+        // Sign-in only: its getToken emits 'tokens' as well, before completeAuth checks that
+        // the sign-in still counts.
+        this.oauth2 = this._newClient();
+        // { client, grant }: the client of the connected account, see _ensureConnected.
+        this._api = null;
+    }
+
+    _newClient() {
+        const client = new OAuth2Client({
             clientId: this.clientId,
             clientSecret: this.clientSecret || undefined,
             redirectUri: this.redirectUri
         });
-        if (!this.clientSecret) omitEmptyClientSecret(this.oauth2);
+        tuneTokenRequests(client, !this.clientSecret, () => this.tokenTimeoutMs);
+        return client;
     }
 
     _ensureConfigured() {
@@ -167,8 +183,25 @@ class GoogleProvider extends CloudProvider {
             throw err;
         }
 
-        this.oauth2.setCredentials(token);
+        // One client per sign-in (CL-035). It keeps the access token it refreshed, and the
+        // refreshed token is saved, so the next request and the next start need no refresh.
+        const grant = token.refresh_token || token.access_token;
+        if (!this._api || this._api.grant !== grant) {
+            const client = this._newClient();
+            client.setCredentials(token);
+            client.on('tokens', tokens => this._saveRefreshed(client, grant, tokens));
+            this._api = { client, grant };
+        }
         return token;
+    }
+
+    // Not after a disconnect or another sign-in: a refresh still under way then belongs to a
+    // client no longer in use, and must not bring its token back.
+    _saveRefreshed(client, grant, tokens) {
+        if (!this._api || this._api.client !== client) return;
+        const stored = this.tokenStore.read(this.id, this.accountKey);
+        if (!stored || (stored.refresh_token || stored.access_token) !== grant) return;
+        this.tokenStore.write(this.id, this.accountKey, { ...stored, ...tokens, refresh_token: tokens.refresh_token || stored.refresh_token });
     }
 
     _handleAuthError(err) {
@@ -176,6 +209,7 @@ class GoogleProvider extends CloudProvider {
         if (isInvalidGrant(err)) {
             console.warn('[GoogleProvider] Token expired or revoked, clearing stored token');
             this.tokenStore.delete(this.id, this.accountKey);
+            this._api = null;
             const newErr = new Error('Session expired. Please reconnect Google Drive.');
             newErr.code = 'NOT_CONNECTED';
             throw newErr;
@@ -184,7 +218,7 @@ class GoogleProvider extends CloudProvider {
     }
 
     _drive() {
-        return google.drive({ version: 'v3', auth: this.oauth2 });
+        return google.drive({ version: 'v3', auth: this._api.client });
     }
 
     async getQuota() {
@@ -538,6 +572,7 @@ class GoogleProvider extends CloudProvider {
             throw err;
         }
         this._authEpoch++;
+        this._api = null;
         this.tokenStore.write(this.id, this.accountKey, tokens);
         return { ok: true };
     }
@@ -545,6 +580,7 @@ class GoogleProvider extends CloudProvider {
     async disconnect() {
         this._authEpoch++;
         this._signIn = null; // an unfinished sign-in must not connect the disk afterwards
+        this._api = null;
         this.tokenStore.delete(this.id, this.accountKey);
         return true;
     }

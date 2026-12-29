@@ -172,6 +172,7 @@ class OneDriveProvider extends CloudProvider {
         // before (refresh, code exchange) must not save its answer afterwards: that would
         // reconnect a disconnected or removed disk, or overwrite the newly connected account.
         this._authEpoch = 0;
+        this.tokenTimeoutMs = 30000;
 
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
 
@@ -223,11 +224,23 @@ class OneDriveProvider extends CloudProvider {
         }
 
         if (token.refresh_token) {
-            const refreshed = await this._refreshToken(token.refresh_token);
+            const refreshed = await this._refreshOnce(token.refresh_token);
             return refreshed.access_token;
         }
 
         return token.access_token;
+    }
+
+    // Requests that find the token expired together share one refresh (CL-036): Microsoft
+    // gives a new refresh token on each use, and parallel refreshes would race to save theirs.
+    _refreshOnce(refreshToken) {
+        if (!this._refreshing || this._refreshing.refreshToken !== refreshToken) {
+            const promise = this._refreshToken(refreshToken).finally(() => {
+                if (this._refreshing && this._refreshing.promise === promise) this._refreshing = null;
+            });
+            this._refreshing = { refreshToken, promise };
+        }
+        return this._refreshing.promise;
     }
 
     async _refreshToken(refreshToken) {
@@ -247,15 +260,11 @@ class OneDriveProvider extends CloudProvider {
         const resp = await fetchFn(tokenUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body
+            body,
+            signal: AbortSignal.timeout(this.tokenTimeoutMs) // an unanswered refresh holds every request
         });
+        const text = await resp.text();
 
-        if (!resp.ok) {
-            const text = await resp.text();
-            throw new Error(`Microsoft refresh failed: ${resp.status} ${text}`);
-        }
-
-        const json = await resp.json();
         if (epoch !== this._authEpoch) {
             // The operation that needed this token belongs to the account it started with;
             // it must not go on with whatever account is connected now.
@@ -263,6 +272,24 @@ class OneDriveProvider extends CloudProvider {
             err.code = 'AUTH_CHANGED';
             throw err;
         }
+
+        if (!resp.ok) {
+            // The sign-in no longer holds (revoked, expired, password changed): the disk is not
+            // connected any more, as with Google, instead of failing every call while it shows
+            // as connected (CL-036).
+            let code = null;
+            try { code = JSON.parse(text).error; } catch { /* not JSON */ }
+            if (code === 'invalid_grant') {
+                this._authEpoch++;
+                this.tokenStore.delete(this.id, this.accountKey);
+                const err = new Error('Session expired. Please reconnect OneDrive.');
+                err.code = 'NOT_CONNECTED';
+                throw err;
+            }
+            throw new Error(`Microsoft refresh failed: ${resp.status} ${text}`);
+        }
+
+        const json = JSON.parse(text);
         const toStore = {
             ...json,
             refresh_token: json.refresh_token || refreshToken,
@@ -695,7 +722,8 @@ class OneDriveProvider extends CloudProvider {
         const resp = await fetchFn(tokenUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body
+            body,
+            signal: AbortSignal.timeout(this.tokenTimeoutMs)
         });
 
         if (!resp.ok) {
