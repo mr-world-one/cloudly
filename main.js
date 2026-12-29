@@ -35,6 +35,8 @@ const vfs = new VirtualFS({
 
 let win;
 let tray;
+// true once the app quits (the window may close), 'exiting' once exitApp runs.
+let quitting = false;
 let oauthServer;
 
 // IPC is accepted only from the main window showing this page, with checked arguments (CL-014).
@@ -357,24 +359,33 @@ function createWindow() {
         win.show();
     });
 
-    win.on("close", (e) => {
+    // Closing the window keeps Cloudly in the tray. Not when the app quits (Exit, shutdown or
+    // sign-out of Windows, Cmd+Q), and not without a tray icon: then it is the only way out
+    // (CL-029, CL-073).
+    win.on('close', (e) => {
+        if (quitting) return;
         e.preventDefault();
-        win.hide();
+        if (tray) win.hide();
+        else exitApp();
     });
+    win.on('session-end', () => { quitting = true; }); // Windows is shutting down: let the window close
+}
+
+// A tray icon of tray size, not the big logo: the .ico on Windows holds every size and Windows
+// picks one; macOS gets 16 px, Linux 32 px.
+function trayImage() {
+    const file = { win32: 'icon.ico', darwin: 'icon_16.png' }[process.platform] || 'icon_32.png';
+    const image = nativeImage.createFromPath(path.join(__dirname, 'assets', file));
+    return image.isEmpty() ? null : image;
 }
 
 function createTray() {
-    const preferred = path.join(__dirname, "assets/cloudly_logo.png");
-    const fallback = path.join(__dirname, "assets/tray.png");
-
-    const trayIcon = fs.existsSync(preferred) ? preferred : fallback;
-    if (!trayIcon || !fs.existsSync(trayIcon)) {
-        console.warn('Tray icon not found - skipping tray creation');
+    const image = trayImage();
+    if (!image) {
+        console.warn('Tray icon not found - skipping tray creation; closing the window quits');
         return;
     }
-
-    console.log('createTray called');
-    tray = new Tray(trayIcon);
+    tray = new Tray(image);
 
     const menu = Menu.buildFromTemplate([
         { label: "Open", click: () => win.show() },
@@ -391,9 +402,19 @@ function createTray() {
 
 // Token saves run in the background (CL-011): let them finish, but do not wait for ever.
 async function exitApp() {
+    if (quitting === 'exiting') return;
+    quitting = 'exiting';
     await Promise.race([tokenStore.flush(), new Promise(resolve => setTimeout(resolve, 5000))]);
     app.exit();
 }
+
+// app.quit() from outside the tray menu (Cmd+Q, the end of a Windows session) goes the same way.
+app.on('before-quit', (e) => {
+    if (quitting === 'exiting') return;
+    e.preventDefault();
+    exitApp();
+});
+app.on('activate', () => { if (win && !win.isDestroyed()) win.show(); }); // macOS: click on the Dock icon
 
 const LEFTOVER_CLEANUP_DELAY_MS = 5000;
 
