@@ -134,6 +134,8 @@ document.addEventListener('DOMContentLoaded', () => {
         const noRoom = /DISTRIBUTED_NO_ROOM:.*?(?:; not available: (.+))?$/.exec(msg);
         if (noRoom) return t('notEnoughSpaceAnywhere') + unavailableNote(noRoom[1] ? noRoom[1].split(', ') : []);
         if (msg.includes('NOT_CONNECTED')) return t('providerNotConnected');
+        // a dead connection (CL-060); a missing part names its own cause
+        if (msg.includes('TRANSFER_STALLED') && !msg.includes('CHUNK_MISSING')) return t('connectionLost');
         return msg;
     }
 

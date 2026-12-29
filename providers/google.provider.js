@@ -3,6 +3,29 @@ const { OAuth2Client } = require('google-auth-library');
 const { google } = require('googleapis');
 const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
 const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
+const { Readable } = require('stream');
+const { createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
+const { transferStalled, SLICE_BYTES, CANCEL_GRACE_MS } = require('../services/upload-request.js');
+
+// The upload body in slices, each taken only when the request asks for the next: their pace
+// follows the socket even for a source that comes as one big chunk (a distributed part is one
+// 32 MiB Buffer), so the watchdog sees a connection that stops taking data (CL-060). A local
+// read error becomes the error of the upload. onEnd: the last slice has been taken.
+async function* watchedSlices(stream, watchdog, onEnd) {
+    try {
+        for await (const chunk of stream) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            for (let i = 0; i < buf.length; i += SLICE_BYTES) {
+                watchdog.touch();
+                yield buf.subarray(i, i + SLICE_BYTES);
+            }
+        }
+    } catch (e) {
+        watchdog.abort(e);
+        throw e;
+    }
+    onEnd();
+}
 
 // A Google client of type "Desktop app" is a public client and needs no secret (CL-012), but
 // google-auth-library still sends an empty client_secret= with every token request (code
@@ -333,9 +356,32 @@ class GoogleProvider extends CloudProvider {
         }
     }
 
-    async uploadStream({ folderId = 'root', name, mimeType, stream, signal }) {
+    // The request is watched (CL-060): a connection that takes no data for stallTimeoutMs, or
+    // gives no answer for twice that after the last byte (as with OneDrive), is aborted with
+    // TRANSFER_STALLED. Cancel aborts it at once while the body is going out; after that the
+    // file may be made already and only the answer tells, so it is awaited a little longer, as
+    // sendBuffer does.
+    async uploadStream({ folderId = 'root', name, mimeType, stream, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS }) {
         this._ensureConfigured();
         this._ensureConnected();
+        if (signal && signal.aborted) throw signal.reason;
+
+        const watchdog = createTransferWatchdog({ stallTimeoutMs, label: 'upload' });
+        let bodyOut = false;
+        let answerTimer = null;
+        let cancelTimer = null;
+        const onCancel = () => {
+            if (!bodyOut) watchdog.abort(signal.reason);
+            else cancelTimer = setTimeout(() => watchdog.abort(signal.reason), CANCEL_GRACE_MS);
+        };
+        if (signal) signal.addEventListener('abort', onCancel, { once: true });
+        const body = watchdog.attach(Readable.from(watchedSlices(stream, watchdog, () => {
+            bodyOut = true;
+            if (!(stallTimeoutMs > 0)) return;
+            watchdog.disarm();
+            answerTimer = setTimeout(() => watchdog.abort(transferStalled('no answer', 2 * stallTimeoutMs)), 2 * stallTimeoutMs);
+        }), { objectMode: false, highWaterMark: 0 }));
+        watchdog.arm();
 
         try {
             const drive = this._drive();
@@ -349,10 +395,10 @@ class GoogleProvider extends CloudProvider {
                 requestBody: fileMetadata,
                 media: {
                     mimeType: mimeType || 'application/octet-stream',
-                    body: stream
+                    body
                 },
                 fields: 'id,name,mimeType,size,modifiedTime,webViewLink'
-            }, { signal });
+            }, { signal: watchdog.signal });
 
             return {
                 id: res.data.id,
@@ -365,8 +411,14 @@ class GoogleProvider extends CloudProvider {
                 webViewLink: res.data.webViewLink
             };
         } catch (err) {
+            if (watchdog.reason) throw watchdog.reason; // stalled, canceled or the local file failed
             if (isStorageFull(err)) throw Object.assign(new Error('NOT_ENOUGH_SPACE: the Google Drive storage of this account is full'), { code: 'NOT_ENOUGH_SPACE' });
             this._handleAuthError(err);
+        } finally {
+            clearTimeout(answerTimer);
+            clearTimeout(cancelTimer);
+            watchdog.dispose();
+            if (signal) signal.removeEventListener('abort', onCancel);
         }
     }
 

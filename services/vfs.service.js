@@ -388,7 +388,8 @@ class VirtualFS {
         if (!adapter || typeof adapter.uploadStream !== 'function') {
             throw new Error('Upload is not supported for this provider');
         }
-        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior });
+        // stallTimeoutMs: a connection that takes no data that long fails the request (CL-060)
+        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior, stallTimeoutMs: this.stallTimeoutMs });
     }
 
     // A new folder in parentId. If the name is taken, OneDrive picks a free one and Google
@@ -427,7 +428,8 @@ class VirtualFS {
     // fullDisks: disks whose cloud has just refused this file for lack of space; they get no
     // part whatever their quota says (CL-021). targetFolderId: the folder of targetDiskId the
     // user uploaded into; its manifest copy goes there, everything else into the roots (CL-020).
-    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, targetFolderId = 'root', replicationFactor, fullDisks = [] }) {
+    // signal: cancels the upload, also of a part that is on its way (CL-060).
+    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, targetFolderId = 'root', replicationFactor, fullDisks = [], signal }) {
         assertItemId(targetFolderId, 'folder id');
 
         const R = (typeof replicationFactor === 'number' && replicationFactor >= 1) ? Math.min(replicationFactor, 2) : 2;
@@ -577,6 +579,7 @@ class VirtualFS {
                 // existing item with the same name must never be overwritten (CL-005).
                 const partName = names.partName(name, objectId, idx);
 
+                if (signal && signal.aborted) throw signal.reason;
                 const buf = await streamToBuffer(createChunkStream(start, end), partSize);
                 const sha256 = crypto.createHash('sha256').update(buf).digest('hex');
 
@@ -592,6 +595,7 @@ class VirtualFS {
                         mimeType: 'application/octet-stream',
                         size: partSize,
                         stream: Readable.from(buf),
+                        signal,
                         conflictBehavior: 'fail'
                     });
                     createdFiles.push({ diskId: diskA, fileId: upA.id });
@@ -602,6 +606,7 @@ class VirtualFS {
                         mimeType: 'application/octet-stream',
                         size: partSize,
                         stream: Readable.from(buf),
+                        signal,
                         conflictBehavior: 'fail'
                     });
                     createdFiles.push({ diskId: diskB, fileId: upB.id });
@@ -627,6 +632,7 @@ class VirtualFS {
                         mimeType: 'application/octet-stream',
                         size: partSize,
                         stream: Readable.from(buf),
+                        signal,
                         conflictBehavior: 'fail'
                     });
                     createdFiles.push({ diskId: diskA, fileId: upA.id });
@@ -687,6 +693,7 @@ class VirtualFS {
                         mimeType: 'application/json',
                         size: manifestBody.length,
                         stream: Readable.from(manifestBody),
+                        signal,
                         conflictBehavior: 'fail'
                     });
                 } catch (e) {
@@ -696,6 +703,8 @@ class VirtualFS {
                 createdFiles.push({ diskId: d, fileId: up.id });
                 replicas.push({ diskId: d, manifestFileId: up.id });
             }
+            // A cancel that came while the last manifest was being answered came too late: the
+            // file is whole in the clouds and reported so, as for an upload to one disk (CL-060).
 
             return {
                 ok: true,

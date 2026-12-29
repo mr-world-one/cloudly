@@ -1,6 +1,8 @@
 const { CloudProvider } = require('./cloud-provider.js');
 const crypto = require('crypto');
 const { resolveOAuthValue, getOAuthConfig } = require('../services/config.js');
+const { sendBuffer } = require('../services/upload-request.js');
+const { DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
 
 // node-fetch v3 is ESM-only. In Electron/Node 18+ we can use global fetch.
 // Fallback to dynamic import for environments without global fetch.
@@ -414,7 +416,9 @@ class OneDriveProvider extends CloudProvider {
     // simple PUT silently replaces, which made one distributed file overwrite another (CL-005).
     // The returned item always comes from the upload response itself, never from a lookup by
     // name: a lookup can find an older item, or one in another folder.
-    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, conflictBehavior = 'rename' }) {
+    // Every request of an upload is watched: a connection that takes no data for stallTimeoutMs,
+    // or gives no answer for twice that after the last byte, fails or retries (CL-060).
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, conflictBehavior = 'rename', stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS }) {
         this._ensureConfigured();
         if (!CONFLICT_BEHAVIORS.has(conflictBehavior)) {
             throw new Error(`OneDrive uploadStream: unknown conflictBehavior "${conflictBehavior}"`);
@@ -423,6 +427,7 @@ class OneDriveProvider extends CloudProvider {
             throw new Error('OneDrive uploadStream requires the size in bytes');
         }
         const accessToken = await this._getAccessToken();
+        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs };
 
         const safeName = (name || 'upload.bin').toString();
         const itemPath = folderId === 'root'
@@ -435,21 +440,22 @@ class OneDriveProvider extends CloudProvider {
             const buf = await readStreamToBuffer(stream, SIMPLE_LIMIT + 1);
             if (buf.length !== size) throw uploadSizeMismatch(buf.length, size);
 
-            const resp = await fetchFn(`${itemPath}/content?@microsoft.graph.conflictBehavior=${conflictBehavior}`, {
+            const resp = await sendBuffer(fetchFn, `${itemPath}/content?@microsoft.graph.conflictBehavior=${conflictBehavior}`, {
                 method: 'PUT',
                 headers: {
                     Authorization: `Bearer ${accessToken}`,
                     'Content-Type': mimeType || 'application/octet-stream'
                 },
                 body: buf,
-                signal
+                makes: true,
+                ...net
             });
             if (!resp.ok) throw await graphUploadError('upload', resp);
             return uploadedItem(await resp.json(), size, this.id);
         }
 
         // Large upload session
-        const sessionResp = await fetchFn(`${itemPath}/createUploadSession`, {
+        const sessionResp = await sendBuffer(fetchFn, `${itemPath}/createUploadSession`, {
             method: 'POST',
             headers: {
                 Authorization: `Bearer ${accessToken}`,
@@ -458,7 +464,7 @@ class OneDriveProvider extends CloudProvider {
             body: JSON.stringify({
                 item: { '@microsoft.graph.conflictBehavior': conflictBehavior, name: safeName }
             }),
-            signal
+            ...net
         });
         if (!sessionResp.ok) throw await graphUploadError('createUploadSession', sessionResp);
 
@@ -486,14 +492,14 @@ class OneDriveProvider extends CloudProvider {
                 while (queued > SESSION_FRAGMENT_BYTES) {
                     const fragment = takeBytes(queue, SESSION_FRAGMENT_BYTES);
                     queued -= SESSION_FRAGMENT_BYTES;
-                    await this._sendFragment(uploadUrl, fragment, offset, size, signal);
+                    await this._sendFragment(uploadUrl, fragment, offset, size, net);
                     offset += fragment.length;
                 }
             }
             if (received !== size) throw uploadSizeMismatch(received, size);
 
             const last = takeBytes(queue, queued);
-            const finalResp = await this._sendFragment(uploadUrl, last, offset, size, signal);
+            const finalResp = await this._sendFragment(uploadUrl, last, offset, size, net);
             return uploadedItem(await finalResp.json(), size, this.id);
         } catch (e) {
             cancelUploadSession(uploadUrl);
@@ -505,7 +511,9 @@ class OneDriveProvider extends CloudProvider {
     // Returns the response of the last range (200/201 with the driveItem). For any other
     // range returns once the server has it. The upload URL carries its own credentials:
     // Graph docs say not to send the Authorization header to it.
-    async _sendFragment(uploadUrl, buf, start, size, signal) {
+    // net: { signal, stallTimeoutMs, answerTimeoutMs } of the upload.
+    async _sendFragment(uploadUrl, buf, start, size, net) {
+        const { signal } = net;
         const end = start + buf.length; // exclusive
         const isLast = end === size;
         let lastError = null;
@@ -519,7 +527,7 @@ class OneDriveProvider extends CloudProvider {
                 // lost). Ask which byte it expects next instead of guessing.
                 let next;
                 try {
-                    next = await this._nextExpectedOffset(uploadUrl, signal);
+                    next = await this._nextExpectedOffset(uploadUrl, net);
                 } catch (e) {
                     if (signal && signal.aborted) throw e;
                     if (e.code === 'UPLOAD_SESSION_GONE' && isLast && maybeDelivered) throw outcomeUnknown();
@@ -538,18 +546,19 @@ class OneDriveProvider extends CloudProvider {
 
             let resp;
             try {
-                resp = await fetchFn(uploadUrl, {
+                resp = await sendBuffer(fetchFn, uploadUrl, {
                     method: 'PUT',
-                    headers: {
-                        'Content-Length': String(buf.length),
-                        'Content-Range': `bytes ${start}-${end - 1}/${size}`
-                    },
+                    headers: { 'Content-Range': `bytes ${start}-${end - 1}/${size}` },
                     body: buf,
-                    signal
+                    makes: isLast, // the last range makes the file
+                    ...net
                 });
             } catch (e) {
                 if (signal && signal.aborted) throw e;
-                lastError = e; // connection interrupted: Graph ignores the bytes of such a request
+                // Connection interrupted or stalled (CL-060). Graph ignores the bytes of a request
+                // cut mid-way, but a stalled answer may follow bytes that did arrive: the status
+                // query before the next attempt tells which.
+                lastError = e;
                 maybeDelivered = true;
                 continue;
             }
@@ -588,8 +597,8 @@ class OneDriveProvider extends CloudProvider {
     }
 
     // Graph docs: GET on the upload URL lists the ranges still missing, e.g. ["12345-"].
-    async _nextExpectedOffset(uploadUrl, signal) {
-        const resp = await fetchFn(uploadUrl, { method: 'GET', signal });
+    async _nextExpectedOffset(uploadUrl, net) {
+        const resp = await sendBuffer(fetchFn, uploadUrl, { method: 'GET', ...net });
         if (resp.status === 404) {
             await resp.arrayBuffer();
             throw uploadError('UPLOAD_SESSION_GONE', 'the upload session no longer exists on the server');

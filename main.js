@@ -1087,7 +1087,10 @@ ipc.handle('upload-file-dialog', {
 
         const createChunkStream = (start, end) => fs.createReadStream(filePath, { start, end });
 
+        // Cancel also stops a part that is on its way, not only the reading of the next (CL-060).
+        const cancelWatch = createTransferWatchdog({ isCanceled: () => isJobCanceled(jobId) });
         const res = await vfs.uploadDistributed({
+            signal: cancelWatch.signal,
             disks: allDisks,
             name,
             mimeType,
@@ -1135,7 +1138,7 @@ ipc.handle('upload-file-dialog', {
                 s._cloudlySha256Stream = prog;
                 return s;
             }
-        });
+        }).finally(() => cancelWatch.dispose());
 
         // Verify distributed result: must have chunks and at least one manifest replica
         const okChunks = res && Array.isArray(res.chunks) && res.chunks.length > 0;

@@ -132,6 +132,7 @@
 
             // Errors
             providerNotConnected: 'Provider is not connected',
+            connectionLost: 'The connection to the cloud was lost: no data moved for too long. Check the internet connection and try again.',
 
             // item types
             type_file: 'File',
@@ -290,6 +291,7 @@
 
             // Errors
             providerNotConnected: 'Провайдер не підключено',
+            connectionLost: 'Зв’язок із хмарою втрачено: дані надто довго не передавалися. Перевірте інтернет і спробуйте ще раз.',
 
             // item types
             type_file: 'Файл',

@@ -70,7 +70,7 @@ function createTransferWatchdog({ isCanceled, stallTimeoutMs = 0, label = '' } =
         if (typeof isCanceled === 'function' && isCanceled()) {
             abort(new Error('CANCELED'));
         } else if (stallTimeoutMs > 0 && lastActivity !== null && Date.now() - lastActivity > stallTimeoutMs) {
-            abort(new Error(`TRANSFER_STALLED: no data for ${Math.round(stallTimeoutMs / 1000)} s${label ? ` (${label})` : ''}`));
+            abort(Object.assign(new Error(`TRANSFER_STALLED: no data for ${Math.round(stallTimeoutMs / 1000)} s${label ? ` (${label})` : ''}`), { code: 'TRANSFER_STALLED' }));
         }
     }, WATCHDOG_INTERVAL_MS);
 
