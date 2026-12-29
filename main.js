@@ -403,6 +403,7 @@ if (!gotTheLock) {
 }
 
 app.whenReady().then(async () => {
+    if (!gotTheLock) return; // this instance is quitting (CL-028): no window, no user data touched
     try {
         console.log('[paths] userData =', app.getPath('userData'));
     } catch { /* ignore */ }
