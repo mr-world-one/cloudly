@@ -854,7 +854,7 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
 // and size) keeps a copy of an older version of the file from being dragged. The same file
 // asked for twice at once is fetched once.
 const DRAG_PREFETCH_MAX_BYTES = 20 * 1024 * 1024;
-const dragPreparing = new Map();
+const dragPreparing = new Map(); // key -> { promise, quiet } of the fetch under way
 
 ipc.handle('prepare-drag-file', {
     disk: f.diskId,
@@ -867,13 +867,22 @@ ipc.handle('prepare-drag-file', {
     if (existing && existing.path && fs.existsSync(existing.path)) {
         return { ok: true, token: existing.token, name: existing.name };
     }
-    if (dragPreparing.has(key)) return dragPreparing.get(key);
+    // The same file asked for again while it is fetched shares that fetch. A drag that finds a
+    // quiet one waits for it, and fetches the file itself if that one gave up on its size: the
+    // file grew since the list was read (CL-106).
+    for (let shared = dragPreparing.get(key); shared; ) {
+        const prep = await shared.promise;
+        if (quiet || !shared.quiet || !(prep && prep.tooBig)) return prep;
+        const now = dragPreparing.get(key);
+        shared = now !== shared ? now : null;
+    }
     const preparing = prepareDragFile({ disk, fileId, key, quiet });
-    dragPreparing.set(key, preparing);
+    const entry = { promise: preparing, quiet };
+    dragPreparing.set(key, entry);
     try {
         return await preparing;
     } finally {
-        dragPreparing.delete(key);
+        if (dragPreparing.get(key) === entry) dragPreparing.delete(key);
     }
 });
 

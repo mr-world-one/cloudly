@@ -478,7 +478,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const target = dragTarget(it);
         if (!target) return Promise.resolve(null);
         const known = dragFiles.get(target.key);
-        if (known) return known.pending || Promise.resolve({ ok: true, token: known.token });
+        if (known && known.token) return Promise.resolve({ ok: true, token: known.token });
+        if (known) {
+            // A drag that finds a quiet fetch under way waits for it, and fetches the file itself
+            // if that one gave up on its size: the file grew since the list was read (CL-106).
+            if (quiet || !known.quiet) return known.pending;
+            return known.pending.then(prep => (prep && prep.tooBig ? prepareDrag(it, { quiet: false }) : prep));
+        }
         const pending = window.api.prepareDragFile(target.disk, it.id, { version: target.version, quiet })
             .then((prep) => {
                 if (prep && prep.ok && prep.token) dragFiles.set(target.key, { token: prep.token });
@@ -488,7 +494,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 dragFiles.delete(target.key);
                 throw err;
             });
-        dragFiles.set(target.key, { pending });
+        dragFiles.set(target.key, { pending, quiet });
         return pending;
     }
 
