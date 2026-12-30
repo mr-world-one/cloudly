@@ -4,7 +4,7 @@
 
 Перший макет напряму (головне вікно і діалог «файл не вміщається»), відхилений 2026-12-30: https://claude.ai/artifact/Ms5mRFuqgs7snnrEB791yT. Вигляд лишаємо нинішнім і освіжаємо (CL-115, `docs/DECISIONS.md`).
 
-Макети вступної анімації з логотипом (CL-114): https://claude.ai/artifact/8fz5K4tfv7gVQKuVTqfUSR
+Макети вступної анімації з логотипом (CL-114): https://claude.ai/artifact/8fz5K4tfv7gVQKuVTqfUSR. Обрано А «Перо», вона вже в застосунку (`docs/DECISIONS.md`).
 
 ## 1. Що зараз заважає (за знімком справжнього вікна і беклогом)
 
