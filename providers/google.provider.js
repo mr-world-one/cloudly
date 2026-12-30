@@ -487,15 +487,17 @@ class GoogleProvider extends CloudProvider {
     // gives no answer for twice that after the last byte (as with OneDrive), is aborted with
     // TRANSFER_STALLED. Cancel aborts it at once while the body is going out; after that the
     // file may be made already and only the answer tells, so it is awaited a little longer, as
-    // sendBuffer does.
-    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, onRetry }) {
+    // sendBuffer does. A file over RESUMABLE_FROM_BYTES goes through a resumable session
+    // (CL-080): onRetry({ waitMs }) tells of a pause before a try, onProgress(bytes) of the bytes
+    // sent so far (CL-061).
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, onRetry, onProgress }) {
         this._ensureConfigured();
         if (!Number.isSafeInteger(size) || size < 0) {
             throw new Error('Google uploadStream requires the size in bytes');
         }
         this._ensureConnected();
         if (signal && signal.aborted) throw signal.reason;
-        if (size > RESUMABLE_FROM_BYTES) return this._uploadResumable({ folderId, name, mimeType, stream, size, signal, stallTimeoutMs, onRetry });
+        if (size > RESUMABLE_FROM_BYTES) return this._uploadResumable({ folderId, name, mimeType, stream, size, signal, stallTimeoutMs, onRetry, onProgress });
 
         const watchdog = createTransferWatchdog({ stallTimeoutMs, label: 'upload' });
         let bodyOut = false;
@@ -559,8 +561,8 @@ class GoogleProvider extends CloudProvider {
     // has ended with exactly `size` bytes: Drive makes the file when the last byte arrives, so
     // a file that changed while it was read makes none (CL-082). An abandoned session makes no
     // file either and expires on its own. onRetry({ waitMs }): a request is tried again.
-    async _uploadResumable({ folderId, name, mimeType, stream, size, signal, stallTimeoutMs, onRetry }) {
-        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs, api: this._api, onRetry };
+    async _uploadResumable({ folderId, name, mimeType, stream, size, signal, stallTimeoutMs, onRetry, onProgress }) {
+        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs, api: this._api, onRetry, onProgress };
         const sessionUrl = await this._startUploadSession({ folderId, name, mimeType: mimeType || 'application/octet-stream', size }, net);
         const queue = [];
         let queued = 0;
@@ -707,11 +709,14 @@ class GoogleProvider extends CloudProvider {
                     if (pos === end && !isLast) return null;
                 }
                 ask = true; // until this try's answer says otherwise
+                const from = pos;
                 const resp = await this._send(sessionUrl, {
                     method: 'PUT',
                     headers: { Authorization: `Bearer ${await token()}`, 'Content-Range': `bytes ${pos}-${end - 1}/${size}` },
                     body: buf.subarray(pos - start),
-                    makes: isLast // the last byte makes the file
+                    makes: isLast, // the last byte makes the file
+                    // onProgress(bytes of the file sent so far)
+                    onSent: typeof net.onProgress === 'function' ? (n) => net.onProgress(from + n) : undefined
                 }, net);
                 if (resp.status === 200 || resp.status === 201) {
                     if (!isLast) throw tooEarly();

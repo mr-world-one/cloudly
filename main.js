@@ -133,7 +133,7 @@ async function uploadLocalStream(disk, { filePath, stat, folderId, name, mimeTyp
         done: false
     });
     try {
-        return await vfs.uploadStream(disk, { folderId, name, mimeType, size, stream: body, signal: watchdog.signal, onRetry });
+        return await vfs.uploadStream(disk, { folderId, name, mimeType, size, stream: body, signal: watchdog.signal, onRetry, onProgress: (sent) => prog.report(sent) });
     } catch (e) {
         throw watchdog.reason || e;
     } finally {
@@ -251,9 +251,23 @@ function markFromInternet(filePath) {
     }
 }
 
+// The bar follows the bytes read from the file, or, once the provider says how much it has sent
+// (report), those: a provider that sends the file in pieces reads a piece before it sends it.
 function createProgressStream({ jobId, label, totalBytes }) {
     let transferred = 0;
+    let sentBytes = null; // null: the provider does not report
     const startedAt = Date.now();
+    const send = (bytes) => {
+        const elapsedMs = Math.max(1, Date.now() - startedAt);
+        sendProgress({
+            jobId,
+            label,
+            transferred: bytes,
+            total: totalBytes,
+            bytesPerSec: Math.round((bytes / elapsedMs) * 1000),
+            done: false
+        });
+    };
 
     const stream = new Transform({
         transform(chunk, _enc, cb) {
@@ -264,22 +278,17 @@ function createProgressStream({ jobId, label, totalBytes }) {
             }
 
             transferred += chunk.length;
-            const elapsedMs = Math.max(1, Date.now() - startedAt);
-            const bytesPerSec = Math.round((transferred / elapsedMs) * 1000);
-
-            sendProgress({
-                jobId,
-                label,
-                transferred,
-                total: totalBytes,
-                bytesPerSec,
-                done: false
-            });
+            if (sentBytes === null) send(transferred);
 
             cb(null, chunk);
         }
     });
-    stream.transferred = () => transferred; // bytes passed so far, for a notice of a retry
+    // bytes so far, for a notice of a retry
+    stream.transferred = () => (sentBytes === null ? transferred : sentBytes);
+    stream.report = (bytes) => {
+        sentBytes = bytes;
+        send(bytes);
+    };
     return stream;
 }
 

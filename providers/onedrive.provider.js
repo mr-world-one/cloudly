@@ -436,7 +436,8 @@ class OneDriveProvider extends CloudProvider {
     // Every request of an upload is watched: a connection that takes no data for stallTimeoutMs,
     // or gives no answer for twice that after the last byte, fails or retries (CL-060).
     // onRetry({ waitMs }): a request of the upload session is tried again (CL-080).
-    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, conflictBehavior = 'rename', stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, onRetry }) {
+    // onProgress(bytes): bytes of the file sent so far, as they go out (CL-061).
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, conflictBehavior = 'rename', stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, onRetry, onProgress }) {
         this._ensureConfigured();
         if (!CONFLICT_BEHAVIORS.has(conflictBehavior)) {
             throw new Error(`OneDrive uploadStream: unknown conflictBehavior "${conflictBehavior}"`);
@@ -445,7 +446,7 @@ class OneDriveProvider extends CloudProvider {
             throw new Error('OneDrive uploadStream requires the size in bytes');
         }
         const accessToken = await this._getAccessToken();
-        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs, onRetry };
+        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs, onRetry, onProgress };
 
         const safeName = (name || 'upload.bin').toString();
         const itemPath = folderId === 'root'
@@ -569,6 +570,8 @@ class OneDriveProvider extends CloudProvider {
                     headers: { 'Content-Range': `bytes ${start}-${end - 1}/${size}` },
                     body: buf,
                     makes: isLast, // the last range makes the file
+                    // onProgress(bytes of the file sent so far), CL-061
+                    onSent: typeof net.onProgress === 'function' ? (n) => net.onProgress(start + n) : undefined,
                     ...net
                 });
             } catch (e) {

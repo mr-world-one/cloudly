@@ -420,12 +420,13 @@ class VirtualFS {
     // overwrites. Google Drive allows duplicate names, so there a new file never touches
     // an existing one whatever the value.
     // onRetry({ waitMs }): the provider tries a request of the upload again (CL-080).
-    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal, conflictBehavior, onRetry }) {
+    // onProgress(bytes): bytes of the file sent so far, from a provider that sends it in pieces.
+    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal, conflictBehavior, onRetry, onProgress }) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(folderId, 'folder id');
         const adapter = this._adapterFor(disk, 'uploadStream', 'Upload');
         // stallTimeoutMs: a connection that takes no data that long fails the request (CL-060)
-        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior, stallTimeoutMs: this.stallTimeoutMs, onRetry });
+        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior, stallTimeoutMs: this.stallTimeoutMs, onRetry, onProgress });
     }
 
     // A new folder in parentId. If the name is taken, OneDrive picks a free one and Google

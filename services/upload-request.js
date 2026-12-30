@@ -11,8 +11,9 @@
 // the answer tells, so it is awaited for up to CANCEL_GRACE_MS more. If it comes, the request
 // returns as usual: what was made is known, and the caller decides what to do with it.
 // body: a Buffer, a string or null (no body). redirect: as for fetch; 'manual' for Drive, whose
-// 308 means "send the rest" and is no redirect. -> a Response whose body is already read, so
-// resp.json() and resp.text() work as usual.
+// 308 means "send the rest" and is no redirect. onSent(n): the body is going out, n bytes of it
+// taken by the connection so far (for a progress bar that follows the network, CL-061).
+// -> a Response whose body is already read, so resp.json() and resp.text() work as usual.
 
 const SLICE_BYTES = 256 * 1024;
 const CANCEL_GRACE_MS = 10 * 1000;
@@ -33,7 +34,7 @@ function uploadSizeMismatch(got, expected) {
     return err;
 }
 
-async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = null, makes = false, redirect, signal, stallTimeoutMs, answerTimeoutMs }) {
+async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = null, makes = false, redirect, signal, stallTimeoutMs, answerTimeoutMs, onSent }) {
     if (signal && signal.aborted) throw signal.reason;
     const bytes = body === null || body === undefined ? null : (Buffer.isBuffer(body) ? body : Buffer.from(String(body)));
     const controller = new AbortController();
@@ -78,6 +79,7 @@ async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = n
                     const n = Math.min(SLICE_BYTES, bytes.length - sent);
                     ctrl.enqueue(new Uint8Array(bytes.buffer, bytes.byteOffset + sent, n));
                     sent += n;
+                    if (typeof onSent === 'function') onSent(sent);
                 }
             }, { highWaterMark: 0 });
             if (bytes.length > 0) init.duplex = 'half';
