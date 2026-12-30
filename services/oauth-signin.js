@@ -38,7 +38,7 @@ function takePendingSignIn(adapter, params) {
     const pending = adapter._signIn;
     const state = params && typeof params.state === 'string' ? params.state : '';
     if (!pending) {
-        throw signInError('OAUTH_UNEXPECTED', 'Cloudly did not start a sign-in for this disk, so this answer was ignored. Start the sign-in in Cloudly.');
+        throw signInError('OAUTH_UNEXPECTED', 'Cloudly did not start a sign-in for this drive, so this answer was ignored. Start the sign-in in Cloudly.');
     }
     if (!state || !sameString(state, pending.state)) {
         throw signInError('OAUTH_STATE_INVALID', 'this answer does not belong to the sign-in Cloudly started (an old or a forged link), so it was ignored. Finish the sign-in from the newest browser tab, or start it again in Cloudly.');
@@ -48,7 +48,7 @@ function takePendingSignIn(adapter, params) {
         throw signInError('OAUTH_STATE_EXPIRED', 'this sign-in took too long and expired. Start it again in Cloudly.');
     }
     if (params.error) {
-        throw signInError('OAUTH_DENIED', 'the sign-in was cancelled or access was not granted. Start it again in Cloudly if you want to connect the disk.');
+        throw signInError('OAUTH_DENIED', 'the sign-in was cancelled or access was not granted. Start it again in Cloudly if you want to connect the drive.');
     }
     if (!params.code) {
         throw signInError('OAUTH_NO_CODE', 'the answer has no authorization code. Start the sign-in again in Cloudly.');

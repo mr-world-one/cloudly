@@ -61,23 +61,23 @@
                     <path class="logo-arcs" stroke="url(#logo-arcs-ink)" stroke-width="20" d="M234 759 A79 79 0 0 1 233.4 601 A82 82 0 0 1 351.8 535.7 A120 120 0 0 1 574.9 592.1 A65 65 0 0 1 656.3 619.5"/>
                 </g>
             </svg>
-            <div class="brand-subtitle" data-i18n="brandSubtitle">Multi-cloud file browser</div>
+            <div class="brand-subtitle" data-i18n="brandSubtitle">Multi-cloud file manager</div>
         </div>
 
         <div class="toolbar">
             <label class="field">
-                <span class="field-label" data-i18n="providerLabel">Provider</span>
-                <select id="provider-select" aria-label="Provider"></select>
+                <span class="field-label" data-i18n="providerLabel">Cloud</span>
+                <select id="provider-select" data-i18n-aria="providerLabel" aria-label="Cloud"></select>
             </label>
 
             <button id="btn-add-disk" class="primary" data-i18n="addDrive">Add drive</button>
             
-            <button id="btn-upload" class="primary" data-i18n="upload" data-i18n-title="uploadToSelectedDrive" title="Upload to selected drive">+ Upload</button>
-            <button id="btn-duplicates" data-i18n="duplicates" data-i18n-title="findDuplicatesAcrossDrives" title="Find duplicate files across drives">Duplicates</button>
+            <button id="btn-upload" class="primary" data-i18n="upload" data-i18n-title="uploadToSelectedDrive" title="Upload a file to the selected drive">Upload</button>
+            <button id="btn-duplicates" data-i18n="duplicates" data-i18n-title="findDuplicatesAcrossDrives" title="Find duplicate files on all drives">Duplicates</button>
 
             <button id="btn-lang" class="small" data-i18n="langToggle" data-i18n-title="switchLanguage" title="Switch language">UKR</button>
 
-            <div id="providers-status" class="providers-status" aria-label="Providers status"></div>
+            <div id="providers-status" class="providers-status" data-i18n-aria="ariaProvidersStatus" aria-label="State of the clouds"></div>
         </div>
     </header>
 
@@ -93,22 +93,22 @@
         <section class="content">
             <div class="items" id="items-panel">
                 <div class="items-header">
-                    <h2 class="panel-title" data-i18n="itemsTitle">Items</h2>
+                    <h2 class="panel-title" data-i18n="itemsTitle">Files</h2>
 
                     <div class="items-tools">
-                        <div class="nav-box" aria-label="Navigation">
+                        <div class="nav-box" data-i18n-aria="ariaNavigation" aria-label="Back and forward">
                             <button id="btn-back" class="nav-btn" title="Back" data-i18n-title="navBackTitle">&lt;</button>
                             <button id="btn-forward" class="nav-btn" title="Forward" data-i18n-title="navForwardTitle">&gt;</button>
                         </div>
 
-                        <input id="search" class="search" type="search" placeholder="Search in folder..." aria-label="Search" data-i18n-placeholder="searchPlaceholder" />
+                        <input id="search" class="search" type="search" placeholder="Search in this folder…" data-i18n-placeholder="searchPlaceholder" data-i18n-aria="ariaSearch" aria-label="Search in this folder" />
                     </div>
 
                     <div class="items-path" id="items-path">-</div>
                 </div>
 
                 <div class="table-wrap">
-                    <table class="items-table" aria-label="Items table">
+                    <table class="items-table" data-i18n-aria="ariaItemsTable" aria-label="Files of the folder">
                         <thead>
                             <tr>
                                 <th data-i18n="nameColumn">Name</th>
@@ -126,8 +126,8 @@
 
     <!-- Transfer/progress overlay (used for downloads/uploads/duplicate scan) -->
     <div id="transfer-overlay" class="transfer-overlay hidden" aria-hidden="true">
-        <div class="transfer-card" role="dialog" aria-modal="true" aria-label="Transfer progress">
-            <div id="transfer-title" class="transfer-title" data-i18n="working">Working...</div>
+        <div class="transfer-card" role="dialog" aria-modal="true" data-i18n-aria="ariaTransferProgress" aria-label="Transfer progress">
+            <div id="transfer-title" class="transfer-title" data-i18n="working">Working…</div>
             <div id="transfer-subtitle" class="transfer-subtitle"></div>
 
             <div class="transfer-bar" style="margin-top:10px;">
@@ -144,7 +144,7 @@
     </div>
 
     <footer class="app-footer">
-        <div id="status-text" data-i18n="loading">Loading...</div>
+        <div id="status-text" data-i18n="loading">Loading…</div>
         <!-- set by i18n.js once the page script runs; for diagnostics only, not shown (CL-100) -->
         <div id="js-alive" hidden> </div>
     </footer>

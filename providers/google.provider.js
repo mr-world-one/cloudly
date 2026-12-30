@@ -871,7 +871,7 @@ class GoogleProvider extends CloudProvider {
 
         const { tokens } = await this.oauth2.getToken({ code: String(params.code), codeVerifier: signIn.verifier });
         if (epoch !== this._authEpoch) {
-            const err = new Error('OAUTH_SUPERSEDED: the disk was disconnected, removed or signed in again while this sign-in was finishing; nothing was saved.');
+            const err = new Error('OAUTH_SUPERSEDED: the drive was disconnected, removed or signed in again while this sign-in was finishing; nothing was saved.');
             err.code = 'OAUTH_SUPERSEDED';
             throw err;
         }

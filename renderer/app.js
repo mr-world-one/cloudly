@@ -19,26 +19,33 @@ document.addEventListener('DOMContentLoaded', () => {
         if (key === 'scan.scanningFilesN') return t('scan_scanningFilesN', parts[1] || '', parts[2] || '');
         if (key === 'scan.hashing') return t('scan_hashing', parts.slice(1).join('/') || '');
 
-        // transfer (from main)
-        if (key === 'transfer.downloading') return t('downloading') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.downloaded') return t('downloaded') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.uploading') return t('uploading') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.uploadingDistributed') return t('uploadingDistributed') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.uploaded') return t('uploaded') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.uploadedDistributed') return t('uploadedDistributed') + ' ' + (parts.slice(1).join('/') || '');
+        // transfer (from main). The name sits inside the sentence of each language (CL-119); a
+        // label without one gets the general text.
+        const rest = parts.slice(1).join('/');
+        const named = (bare, withName) => (rest ? t(withName, rest) : t(bare));
+        if (key === 'transfer.downloading') return named('downloading', 'downloadingName');
+        if (key === 'transfer.downloaded') return named('ready', 'downloaded');
+        if (key === 'transfer.uploading') return named('uploading', 'uploadingName');
+        if (key === 'transfer.uploadingDistributed') return named('uploadingDistributed', 'uploadingDistributedName');
+        if (key === 'transfer.uploaded') return named('ready', 'uploaded');
+        if (key === 'transfer.uploadedDistributed') return named('ready', 'uploadedDistributed');
         if (key === 'transfer.uploadedFiles') return t('uploadedFiles', parts[1] || '0');
-        if (key === 'transfer.zipping') return t('zipping') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.adding') return t('adding') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.saved') return t('saved') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.reconstructing') return t('reconstructing') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.reconstructingChunk') return t('reconstructingChunk', parts[1] || '', parts[2] || '');
+        if (key === 'transfer.zipping') return named('preparingZip', 'zipping');
+        if (key === 'transfer.adding') return named('preparingZip', 'adding');
+        if (key === 'transfer.saved') return named('ready', 'saved');
+        if (key === 'transfer.reconstructing') return named('working', 'reconstructing');
+        if (key === 'transfer.reconstructingChunk') {
+            // the name may hold a slash; the part number is the last piece
+            const name = parts.slice(1, -1).join('/');
+            return t('reconstructingChunk', name, parts.length > 2 ? parts[parts.length - 1] : '');
+        }
         if (key === 'transfer.retrying') return t('retryingIn', parts[1] || '', parts.slice(2).join('/') || '');
         if (key === 'transfer.retryingNow') return t('retryingNow', parts.slice(1).join('/') || '');
         if (key === 'transfer.preparingDrag') return t('preparingDragOf', parts.slice(1).join('/') || '');
         if (key === 'transfer.readyToDrag') return t('readyToDragOf', parts.slice(1).join('/') || '');
         if (key === 'transfer.uploadingPart') return t('uploadingPart', parts[1] || '', parts[2] || '', parts.slice(3).join('/') || '');
-        if (key === 'transfer.opening') return t('opening') + ' ' + (parts.slice(1).join('/') || '');
-        if (key === 'transfer.opened') return t('opened') + ' ' + (parts.slice(1).join('/') || '');
+        if (key === 'transfer.opening') return named('opening', 'openingName');
+        if (key === 'transfer.opened') return named('ready', 'opened');
         if (key === 'transfer.scanningDuplicates') return t('scanningDuplicates');
         if (key === 'transfer.scanDone') return t('scanDone');
         if (key === 'transfer.canceled') return t('canceled');
@@ -92,9 +99,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
         tellMainLanguage(lang);
 
-        // update dynamic labels after language switch
+        // Everything else drawn from the dictionary is drawn again in the new language (CL-119):
+        // the path, the column headers, the table (its empty row, types, sizes and dates, or the
+        // not-connected hint), the selection on it, the sidebar button and the status line.
         try { if (itemsPath) itemsPath.textContent = currentPathLabel(); } catch { /* ignore */ }
         try { buildHeaderMenus(); } catch { /* ignore */ }
+        try { applySearchAndSort(); updateSelectionUI(); } catch { /* ignore */ }
+        try { setSidebarCollapsed(isSidebarCollapsed()); } catch { /* ignore */ }
+        try { retranslateStatus(); } catch { /* ignore */ }
     }
 
     // The native dialogs and the tray menu of main speak the language of the page (CL-026).
@@ -117,7 +129,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const nextLang = getUiLang() === 'uk' ? 'en' : 'uk';
             setUiLang(nextLang);
 
-            try { await loadDrives(); } catch { /* ignore */ }
+            try { await loadDrives({ keepStatus: true }); } catch { /* ignore */ }
             try { await refreshProvidersUI(); } catch { /* ignore */ }
         });
     }
@@ -133,8 +145,18 @@ document.addEventListener('DOMContentLoaded', () => {
     let uiCancelRequested = false;
     let activeOperation = null;
 
+    // The status line keeps how its text is made: given a function, it calls it now and again
+    // after a language switch, so the line follows the language (CL-119). A plain text is put
+    // back as it was: the switch must not leave the line on the "Loading" of the markup.
+    let statusSource = null;
     function setStatus(text) {
-        if (statusText) statusText.textContent = text;
+        statusSource = typeof text === 'function' ? text : String(text ?? '');
+        retranslateStatus();
+    }
+
+    function retranslateStatus() {
+        if (statusSource === null || !statusText) return;
+        statusText.textContent = typeof statusSource === 'function' ? statusSource() : statusSource;
     }
 
     function friendlyError(err) {
@@ -145,6 +167,10 @@ document.addEventListener('DOMContentLoaded', () => {
         // vfs names the disks that did not answer; the user sees the names given to them (CL-074)
         const noRoom = /DISTRIBUTED_NO_ROOM:.*?(?:; not available: (.+))?$/.exec(msg);
         if (noRoom) return t('notEnoughSpaceAnywhere') + unavailableNote(noRoom[1] ? noRoom[1].split(', ') : []);
+        // a part none of whose copies could be read; its details may name a drive that is not
+        // connected, so it goes before NOT_CONNECTED (CL-119)
+        const missing = /CHUNK_MISSING: Chunk (\d+)/.exec(msg);
+        if (missing) return t('chunkMissing', missing[1]);
         if (msg.includes('NOT_CONNECTED')) return t(msg.includes('SIGN_IN_EXPIRED') ? 'signInLost' : 'providerNotConnected');
         // a disk cannot be removed while a transfer runs; a removed one is gone (CL-064)
         if (msg.includes('DISK_BUSY')) return t('diskBusy');
@@ -171,6 +197,26 @@ document.addEventListener('DOMContentLoaded', () => {
         // the computer's own disk when saving (CL-079): full, or no right to write there
         if (/\bENOSPC\b/.test(msg)) return t('localDiskFull');
         if (/\b(EACCES|EPERM|EROFS)\b/.test(msg)) return t('localNoAccess');
+        // the other codes a user can meet, each in words of the language (CL-119)
+        if (msg.includes('LOCAL_WRITE_FAILED')) return t('localWriteFailed');
+        if (msg.includes('MANIFEST_WITHOUT_ID')) return t('manifestWithoutId');
+        if (msg.includes('MANIFEST_INVALID')) return t('manifestInvalid');
+        if (msg.includes('RECONSTRUCT_SIZE_MISMATCH')) return t('reconstructSizeMismatch');
+        const diskMissing = /DISTRIBUTED_DELETE_DISK_MISSING: .*?: (.+)\. Nothing was deleted/.exec(msg);
+        if (diskMissing) return t('deleteDiskMissing', diskMissing[1]);
+        if (msg.includes('DISTRIBUTED_DELETE_INCOMPLETE')) {
+            return t(msg.includes('the manifest could not be') ? 'deleteManifestIncomplete' : 'deletePartsIncomplete');
+        }
+        if (msg.includes('GOOGLE_TRASH_NOT_ALLOWED')) return t('trashNotAllowed');
+        if (msg.includes('UPLOAD_SESSION_OUT_OF_SYNC')) return t('uploadOutOfSync');
+        if (msg.includes('UPLOAD_PICK_GONE')) return t('uploadPickGone');
+        if (msg.includes('NOT_ENOUGH_SPACE')) return t('cloudFull');
+        if (msg.includes('DISK_LIST_UNREADABLE')) return t('diskListUnreadable');
+        if (/^TIMEOUT: /.test(msg)) return t('cloudNoAnswer');
+        // a cloud that refuses a change (the providers say it without a code in front)
+        if (/INSUFFICIENT_PERMISSIONS|insufficient permissions|sufficient permissions|access denied/i.test(msg)) return t('noPermission');
+        // no network at all, or a connection that broke before any answer
+        if (/\b(ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH)\b|fetch failed|socket hang up/i.test(msg)) return t('noConnection');
         return msg;
     }
 
@@ -219,7 +265,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             uiCancelRequested = true;
 
-            setStatus(t('cancelRequested'));
+            setStatus(() => t('cancelRequested'));
             hideOverlay();
 
             const jobId = activeTransferJobId;
@@ -250,7 +296,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (p.error) {
                 const text = friendlyError({ message: p.error });
-                setStatus(`${t('error')}: ${text}`);
+                setStatus(() => `${t('error')}: ${friendlyError({ message: p.error })}`);
                 showOverlay({ title: t('error'), subtitle: text, percent: undefined });
                 if (p.done) setTimeout(() => {
                     hideOverlay();
@@ -262,7 +308,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (typeof p.transferred === 'number' && typeof p.total === 'number' && p.total > 0) {
                 const pct = Math.min(100, Math.round((p.transferred / p.total) * 100));
                 const label = p.label ? translateProgressLabel(p.label) : t('transfer');
-                setStatus(`${label}: ${pct}% (Esc)`);
+                setStatus(() => `${p.label ? translateProgressLabel(p.label) : t('transfer')}: ${pct}% (${t('escToCancel')})`);
                 showOverlay({ title: label, subtitle: ' ', percent: pct });
                 if (p.done) setTimeout(() => {
                     hideOverlay();
@@ -274,7 +320,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (typeof p.fileIndex === 'number' && typeof p.totalFiles === 'number' && p.totalFiles > 0) {
                 const pct = Math.min(100, Math.round((p.fileIndex / p.totalFiles) * 100));
                 const label = p.label ? translateProgressLabel(p.label) : t('working');
-                setStatus(`${label}: ${p.fileIndex}/${p.totalFiles} (Esc)`);
+                setStatus(() => `${p.label ? translateProgressLabel(p.label) : t('working')}: ${p.fileIndex}/${p.totalFiles} (${t('escToCancel')})`);
                 showOverlay({ title: label, subtitle: `${p.fileIndex}/${p.totalFiles}`, percent: pct });
                 if (p.done) setTimeout(() => {
                     hideOverlay();
@@ -285,7 +331,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
             if (p.label) {
                 const label = translateProgressLabel(p.label);
-                setStatus(p.done ? label : `${label} (Esc)`);
+                setStatus(() => (p.done ? translateProgressLabel(p.label) : `${translateProgressLabel(p.label)} (${t('escToCancel')})`));
                 showOverlay({ title: label, subtitle: '', percent: undefined });
                 if (p.done) setTimeout(() => {
                     hideOverlay();
@@ -299,7 +345,7 @@ document.addEventListener('DOMContentLoaded', () => {
         if (e.key === 'Escape' && activeTransferJobId && window.api && typeof window.api.cancelTransfer === 'function') {
             try {
                 await window.api.cancelTransfer(activeTransferJobId);
-                setStatus(t('cancelRequested'));
+                setStatus(() => t('cancelRequested'));
             } catch {
                 // ignore
             }
@@ -311,22 +357,29 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!raw) return '';
         const d = new Date(raw);
         if (Number.isNaN(d.getTime())) return '';
-        const lang = getUiLang();
-        const locale = lang === 'uk' ? 'uk-UA' : 'en-US';
-        return d.toLocaleString(locale);
+        // date and time to the minute, as the language writes them (CL-119)
+        return d.toLocaleString(uiLocale(), { year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
     }
 
+    function uiLocale() {
+        return getUiLang() === 'uk' ? 'uk-UA' : 'en-US';
+    }
+
+    // Units and the decimal mark of the language (CL-119): 1.5 GB, 1,5 ГБ.
+    const SIZE_UNITS = { en: ['B', 'KB', 'MB', 'GB', 'TB'], uk: ['Б', 'КБ', 'МБ', 'ГБ', 'ТБ'] };
     function formatSize(bytes) {
         if (typeof bytes !== 'number' || Number.isNaN(bytes)) return '';
-        const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+        const units = SIZE_UNITS[getUiLang() === 'uk' ? 'uk' : 'en'];
         let n = bytes;
         let u = 0;
         while (n >= 1024 && u < units.length - 1) {
             n /= 1024;
             u++;
         }
-        const val = u === 0 ? String(Math.round(n)) : n.toFixed(n >= 10 ? 1 : 2);
-        return `${val} ${units[u]}`;
+        const digits = u === 0 ? 0 : (n >= 10 ? 1 : 2);
+        if (u === 0) n = Math.round(n);
+        const val = n.toLocaleString(uiLocale(), { minimumFractionDigits: digits, maximumFractionDigits: digits });
+        return `${val}\u00a0${units[u]}`;
     }
 
     // Builds an element with plain-text content. Names of files and disks come from the cloud
@@ -371,7 +424,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (!confirmDelete(item)) return;
 
-        setStatus(t('deleting'));
+        setStatus(() => t('deleting'));
         if (item.isDistributed) {
             await window.api.deleteDistributed(disk, item.id);
         } else {
@@ -379,7 +432,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         await loadFolder();
-        setStatus(t('movedToTrash', name));
+        setStatus(() => t('movedToTrash', name));
     }
 
     const ALL_DRIVES_ID = '__all__';
@@ -501,14 +554,14 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function prepareDragAndTell(it) {
-        setStatus(t('dragPreparing', it.name));
+        setStatus(() => t('dragPreparing', it.name));
         prepareDrag(it, { quiet: false }).then((prep) => {
-            if (prep && prep.ok && prep.token) setStatus(t('dragReady', it.name));
-            else if (prep && prep.error === 'EXPORT_NOT_SUPPORTED') setStatus(t('dragExportNotSupported'));
-            else setStatus(t('ready'));
+            if (prep && prep.ok && prep.token) setStatus(() => t('dragReady', it.name));
+            else if (prep && prep.error === 'EXPORT_NOT_SUPPORTED') setStatus(() => t('dragExportNotSupported'));
+            else setStatus(() => t('ready'));
         }).catch((err) => {
             console.error(err);
-            setStatus(friendlyError(err));
+            setStatus(() => friendlyError(err));
         });
     }
 
@@ -525,7 +578,7 @@ document.addEventListener('DOMContentLoaded', () => {
             prepareDragAndTell(it);
         }).catch((err) => {
             console.error(err);
-            setStatus(friendlyError(err));
+            setStatus(() => friendlyError(err));
         });
     }
 
@@ -795,16 +848,16 @@ document.addEventListener('DOMContentLoaded', () => {
             addItem(t('download'), async () => {
                 const disk = diskForItem(item);
                 try {
-                    setStatus(t('downloading'));
+                    setStatus(() => t('downloading'));
                     if (item.isDistributed) {
                         await window.api.downloadDistributedSaveAs(disk, item.id, item.name);
                     } else {
                         await window.api.downloadFileSaveAs(disk, item.id);
                     }
-                    setStatus(t('ready'));
+                    setStatus(() => t('ready'));
                 } catch (e) {
                     console.error(e);
-                    setStatus(t('error'));
+                    setStatus(() => t('error'));
                     iAlert(`${t('downloadFailed')}: ${friendlyError(e)}`);
                 }
             });
@@ -815,12 +868,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (!ok) return;
 
                 try {
-                    setStatus(t('preparingZip'));
+                    setStatus(() => t('preparingZip'));
                     await window.api.downloadFolderZipSaveAs(disk, item.id, item.name);
-                    setStatus(t('ready'));
+                    setStatus(() => t('ready'));
                 } catch (e) {
                     console.error(e);
-                    setStatus(t('error'));
+                    setStatus(() => t('error'));
                     iAlert(`${t('downloadFailed')}: ${friendlyError(e)}`);
                 }
             });
@@ -839,17 +892,17 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!trimmed || trimmed === item.name) return;
 
             try {
-                setStatus(t('renaming'));
+                setStatus(() => t('renaming'));
                 // a distributed file is all its manifest copies (CL-058)
                 const res = item.isDistributed
                     ? await window.api.renameDistributed(disk, item.id, trimmed)
                     : await window.api.renameItem(disk, item.id, trimmed);
                 await loadFolder();
-                setStatus(t('ready'));
+                setStatus(() => t('ready'));
                 if (item.isDistributed && res && res.warnings && res.warnings.length) iAlert(t('renamePartly'));
             } catch (e) {
                 console.error(e);
-                setStatus(t('error'));
+                setStatus(() => t('error'));
                 iAlert(`${t('renameFailed')}: ${friendlyError(e)}`);
             }
         });
@@ -860,7 +913,7 @@ document.addEventListener('DOMContentLoaded', () => {
             try { await doDelete(item); }
             catch (e) {
                 console.error(e);
-                setStatus(t('error'));
+                setStatus(() => t('error'));
                 iAlert(`${t('deleteFailed')}: ${friendlyError(e)}`);
             }
         });
@@ -1077,12 +1130,12 @@ document.addEventListener('DOMContentLoaded', () => {
     // Opens the sign-in of a disk in the browser; auth-updated redraws the page once it is done.
     async function connectDisk(diskId) {
         try {
-            setStatus(t('openingBrowser'));
+            setStatus(() => t('openingBrowser'));
             await window.api.startAuth(diskId);
-            setStatus(t('ready'));
+            setStatus(() => t('ready'));
         } catch (err) {
             console.error(err);
-            setStatus(t('error'));
+            setStatus(() => t('error'));
             iAlert(friendlyError(err));
         }
     }
@@ -1149,7 +1202,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const total = (typeof it._distributedTotalSize === 'number') ? it._distributedTotalSize : (typeof it.size === 'number' ? it.size : undefined);
                     const local = (typeof it._distributedLocalSize === 'number') ? it._distributedLocalSize : undefined;
                     if (typeof total === 'number' && typeof local === 'number') {
-                        tdSize.textContent = `${formatSize(total)} (${formatSize(local)} ${t('here')})`;
+                        tdSize.textContent = t('sizeHere', formatSize(total), formatSize(local));
                     } else if (typeof total === 'number') {
                         tdSize.textContent = formatSize(total);
                     } else {
@@ -1201,12 +1254,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
                     if (it.type === 'file') {
                         try {
-                            setStatus(t('opening'));
+                            setStatus(() => t('opening'));
                             const disk = diskForItem(it);
                             if (it.isDistributed) await window.api.openDistributed(disk, it.id);
                             else await window.api.downloadFile(disk, it.id);
-                            setStatus(t('ready'));
-                        } catch (e) { console.error(e); setStatus(t('error')); iAlert(friendlyError(e)); }
+                            setStatus(() => t('ready'));
+                        } catch (e) { console.error(e); setStatus(() => t('error')); iAlert(friendlyError(e)); }
                     }
                     return;
                 }
@@ -1222,11 +1275,11 @@ document.addEventListener('DOMContentLoaded', () => {
 
                 if (it.type === 'file') {
                     try {
-                        setStatus(t('opening'));
+                        setStatus(() => t('opening'));
                         if (it.isDistributed) await window.api.openDistributed(state.diskId, it.id);
                         else await window.api.downloadFile(state.diskId, it.id);
-                        setStatus(t('ready'));
-                    } catch (e) { console.error(e); setStatus(t('error')); iAlert(friendlyError(e)); }
+                        setStatus(() => t('ready'));
+                    } catch (e) { console.error(e); setStatus(() => t('error')); iAlert(friendlyError(e)); }
                 }
             });
 
@@ -1284,7 +1337,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         try {
-            setStatus(t('loading'));
+            setStatus(() => t('loading'));
 
             // A folder is read to its last page (CL-018): the first page is shown at once, the
             // whole folder when every page is there. A newer loadFolder stops this one.
@@ -1320,13 +1373,14 @@ document.addEventListener('DOMContentLoaded', () => {
                     pageToken = (res && res.nextPageToken) || null;
                     if (pageToken) {
                         if (!shown) show(items.slice());
-                        setStatus(`${t('loading')} ${items.length}`);
+                        const count = items.length;
+                        setStatus(() => t('loadingN', count));
                     }
                 } while (pageToken);
             }
             if (loadFolderCounter !== currentCounter) return;
             show(items);
-            setStatus(t('ready'));
+            setStatus(() => t('ready'));
 
             const distributedItems = state.items.filter(it => it && it.isDistributed && (it.manifestFileId || it.id));
             if (distributedItems.length > 0) {
@@ -1354,7 +1408,7 @@ document.addEventListener('DOMContentLoaded', () => {
                                 const tdSize = tr.querySelector('.col-size');
                                 if (tdSize) {
                                     if (typeof total === 'number' && typeof local === 'number') {
-                                        tdSize.textContent = `${formatSize(total)} (${formatSize(local)} ${t('here')})`;
+                                        tdSize.textContent = t('sizeHere', formatSize(total), formatSize(local));
                                     } else if (typeof total === 'number') {
                                         tdSize.textContent = formatSize(total);
                                     }
@@ -1379,12 +1433,12 @@ document.addEventListener('DOMContentLoaded', () => {
                 resetSelection();
                 renderDetails(null);
                 renderNotConnected();
-                setStatus(t('notConnected'));
+                setStatus(() => t('notConnected'));
                 updateNavButtons();
                 return;
             }
             console.error(e);
-            setStatus(t('error'));
+            setStatus(() => t('error'));
             iAlert(friendlyError(e));
             renderTable([]);
             updateNavButtons();
@@ -1440,7 +1494,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // and only by the newest call: two redraws at once (a disconnect and its auth-updated, two
     // quick clicks on Add) duplicated the disks, and one that answers late must not win (CL-023).
     let drivesGeneration = 0;
-    async function loadDrives() {
+    async function loadDrives(opts = {}) {
         const generation = ++drivesGeneration;
         const disks = await window.api.listDisks();
         const aliasRes = (window.api && typeof window.api.getDiskAliases === 'function') ? await window.api.getDiskAliases() : null;
@@ -1544,7 +1598,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         const pctUsed = Math.min(100, Math.max(0, Math.round((used / total) * 100)));
                         quotaFill.style.width = `${pctUsed}%`;
                         const free = (typeof remaining === 'number') ? remaining : Math.max(0, total - used);
-                        quotaLabel.textContent = `${formatSize(free)} ${t('free')} / ${formatSize(total)}`;
+                        quotaLabel.textContent = t('quotaFree', formatSize(free), formatSize(total));
                     } else {
                         quotaLabel.textContent = '';
                         quotaBar.style.display = 'none';
@@ -1563,7 +1617,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 e.stopPropagation();
                 try {
                     const cur = await getStatus();
-                    setStatus((cur && cur.connected) ? t('disconnecting') : t('openingBrowser'));
+                    setStatus(() => ((cur && cur.connected) ? t('disconnecting') : t('openingBrowser')));
 
                     if (cur && cur.connected) {
                         await window.api.disconnect(disk.id);
@@ -1572,10 +1626,10 @@ document.addEventListener('DOMContentLoaded', () => {
                     }
 
                     await loadDrives();
-                    setStatus(t('ready'));
+                    setStatus(() => t('ready'));
                 } catch (err) {
                     console.error(err);
-                    setStatus(t('error'));
+                    setStatus(() => t('error'));
                     iAlert(friendlyError(err));
                 }
             });
@@ -1592,7 +1646,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     await window.api.removeDisk(disk.id);
                 } catch (err) {
                     console.error(err);
-                    setStatus(t('error'));
+                    setStatus(() => t('error'));
                     iAlert(friendlyError(err));
                     await loadDrives();
                     return;
@@ -1648,7 +1702,7 @@ document.addEventListener('DOMContentLoaded', () => {
             node.dataset.connected = (stat && stat.connected) ? '1' : '0';
         }
 
-        setStatus(`${t('drivesLoaded')}: ${disks.length}`);
+        if (!opts.keepStatus) setStatus(() => t('drivesLoaded', disks.length));
     }
 
     btnBack.addEventListener('click', async () => {
@@ -1695,7 +1749,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 removed = true;
             } catch (err) {
                 console.error(err);
-                setStatus(t('error'));
+                setStatus(() => t('error'));
                 iAlert(friendlyError(err));
             }
             if (removed) await forgetRemovedDisk(last.id);
@@ -1715,7 +1769,7 @@ document.addEventListener('DOMContentLoaded', () => {
             if (!st || !st.connected) return;
             const shown = state.diskId === ALL_DRIVES_ID ? (state.allCtx.activeDiskId || ALL_DRIVES_ID) : state.diskId;
             if (shown === providerId || shown === ALL_DRIVES_ID) await loadFolder();
-            setStatus(`${t('authCompleted')}: ${state.diskNames[providerId] || providerId}`);
+            setStatus(() => t('authCompleted', state.diskNames[providerId] || providerId));
         } catch (e) {
             console.error(e);
         }
@@ -1755,7 +1809,7 @@ document.addEventListener('DOMContentLoaded', () => {
         renderTable([]);
         renderDetails(null);
         updateNavButtons();
-        setStatus(t('ready'));
+        setStatus(() => t('ready'));
     }
 
     init();
@@ -1773,18 +1827,18 @@ document.addEventListener('DOMContentLoaded', () => {
 
         if (!canR1 && !canR2) {
             iAlert(about + t('notEnoughSpaceAnywhere') + note);
-            setStatus(t('canceled'));
+            setStatus(() => t('canceled'));
             return null;
         }
 
         let chosenR = null;
         if (canR1 && canR2) {
             const choice = await promptChoice({
-                title: t('uploadingDistributed') || 'Upload distributed',
-                message: about + t('distributedUploadChoice'),
+                title: t('distributedUploadTitle'),
+                message: about + t('distributedUploadChoice') + note,
                 choices: [
-                    { value: '2', label: '2' },
-                    { value: '1', label: '1' }
+                    { value: '2', label: t('withReplica') },
+                    { value: '1', label: t('withoutReplica') }
                 ],
                 defaultValue: '2'
             });
@@ -1796,11 +1850,11 @@ document.addEventListener('DOMContentLoaded', () => {
             chosenR = 1;
         }
         if (!chosenR) {
-            setStatus(t('canceled'));
+            setStatus(() => t('canceled'));
             return null;
         }
 
-        setStatus(t('uploadingDistributed'));
+        setStatus(() => t('uploadingDistributed'));
         return await window.api.uploadFileDialog(diskId, offer.folderId, {
             forceDistributed: true,
             uploadToken: offer.uploadToken, // the file picked or dropped (CL-014)
@@ -1816,7 +1870,7 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         try {
-            setStatus(t('uploading'));
+            setStatus(() => t('uploading'));
             const res = await window.api.uploadFileDialog(targetDiskId, folderId);
 
             if (res && res.ok && res.mode === 'distributed' && res.needsConfirm) {
@@ -1846,10 +1900,10 @@ document.addEventListener('DOMContentLoaded', () => {
             }
 
             await loadFolder();
-            setStatus(t('ready'));
+            setStatus(() => t('ready'));
         } catch (e) {
             console.error(e);
-            setStatus(t('error'));
+            setStatus(() => t('error'));
             iAlert(`${t('uploadFailed')}: ${friendlyError(e)}`);
         }
     }
@@ -1875,7 +1929,7 @@ document.addEventListener('DOMContentLoaded', () => {
             h.style.cssText = 'display:flex;align-items:baseline;justify-content:space-between;';
             const hTitle = makeEl('div', null, t('duplicatesTitle'));
             hTitle.style.fontWeight = '800';
-            const hMode = makeEl('div', 'muted', t('modeLabel', mode));
+            const hMode = makeEl('div', 'muted', t('modeLabel', mode === 'deep' ? t('scanDeep') : t('scanQuick')));
             hMode.style.fontSize = '12px';
             h.append(hTitle, hMode);
 
@@ -1913,7 +1967,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                     const title = document.createElement('div');
                     title.style.fontWeight = '700';
-                    title.textContent = `${g.name || 'file'} - ${typeof g.size === 'number' ? formatSize(g.size) : ''} (${(g.items || []).length})`;
+                    title.textContent = t('duplicateGroup', g.name || '', typeof g.size === 'number' ? formatSize(g.size) : '', (g.items || []).length);
 
                     const ul = document.createElement('div');
                     ul.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-top:8px;';
@@ -1928,7 +1982,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
                         const line1 = document.createElement('div');
                         line1.style.cssText = 'white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
-                        line1.textContent = `${it.diskId} - ${it.path || it.name}`;
+                        line1.textContent = `${state.diskNames[it.diskId] || it.diskId} \u2014 ${it.path || it.name}`;
 
                         const line2 = document.createElement('div');
                         line2.className = 'muted';
@@ -1953,21 +2007,21 @@ document.addEventListener('DOMContentLoaded', () => {
                         btnDel.addEventListener('click', async (e) => {
                             e.preventDefault(); e.stopPropagation();
                             if (!canDelete()) { iAlert(t('keepOneCopy')); return; }
-                            const ok = iConfirm(t('deleteConfirm', it.diskId, it.path || it.name));
+                            const ok = iConfirm(t('deleteConfirm', state.diskNames[it.diskId] || it.diskId, it.path || it.name));
                             if (!ok) return;
 
                             try {
-                                setStatus(t('deleting'));
+                                setStatus(() => t('deleting'));
                                 showOverlay({ title: t('deleting'), subtitle: it.name || 'file', percent: undefined });
                                 await window.api.deleteItem(it.diskId, it.fileId);
                                 it._deleted = true;
                                 g.items = (g.items || []).filter(x => x !== it);
-                                setStatus(t('movedToTrash', it.name || it.path || ''));
+                                setStatus(() => t('movedToTrash', it.name || it.path || ''));
                                 hideOverlay();
                                 render();
                             } catch (err) {
                                 console.error(err);
-                                setStatus(t('error'));
+                                setStatus(() => t('error'));
                                 hideOverlay();
                                 iAlert(`${t('deleteFailed')}: ${friendlyError(err)}`);
                             }
@@ -2018,27 +2072,27 @@ document.addEventListener('DOMContentLoaded', () => {
             uiCancelRequested = false;
             try { if (transferCancel) transferCancel.disabled = false; } catch { /* ignore */ }
 
-            setStatus(m === 'deep' ? t('scanningDeep') : t('scanningDuplicates'));
+            setStatus(() => (m === 'deep' ? t('scanningDeep') : t('scanningDuplicates')));
             showOverlay({ title: t('scanningDuplicates'), subtitle: m === 'deep' ? t('scanDeep') : t('scanQuick'), percent: undefined });
 
             const res = await window.api.findDuplicates({ mode: m, maxItemsPerDisk: 5000 });
 
             if (res && res.canceled) {
                 hideOverlay();
-                setStatus(t('canceled'));
+                setStatus(() => t('canceled'));
                 return;
             }
 
             if (uiCancelRequested) {
                 hideOverlay();
-                setStatus(t('canceled'));
+                setStatus(() => t('canceled'));
                 return;
             }
 
             hideOverlay();
 
             const groups = res && Array.isArray(res.groups) ? res.groups : [];
-            setStatus(t('ready'));
+            setStatus(() => t('ready'));
 
             if (groups.length === 0) { iAlert(t('noDuplicates')); return; }
 
@@ -2046,7 +2100,7 @@ document.addEventListener('DOMContentLoaded', () => {
             await loadFolder();
         } catch (e) {
             console.error('[ui] runDuplicateScan failed', e);
-            setStatus(t('error'));
+            setStatus(() => t('error'));
             hideOverlay();
             iAlert(`${t('duplicatesFailed')}: ${friendlyError(e)}`);
         } finally {
@@ -2120,16 +2174,16 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         try {
-            setStatus(t('uploading'));
+            setStatus(() => t('uploading'));
             const res = await window.api.uploadDroppedFiles(target.diskId, target.folderId, files);
             if (res.noPaths) {
-                setStatus(t('ready'));
+                setStatus(() => t('ready'));
                 iAlert(t('dropOnlyLocalFiles'));
                 return;
             }
             if (res.canceled) {
                 await loadFolder();
-                setStatus(t('canceled'));
+                setStatus(() => t('canceled'));
                 return;
             }
             hideOverlay(); // the questions below must not stand under the progress
@@ -2140,7 +2194,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     const up = await uploadDistributedOffer(target.diskId, offer);
                     if (up && up.canceled) { // Cancel stops the whole drop, as during the upload above
                         await loadFolder();
-                        setStatus(t('canceled'));
+                        setStatus(() => t('canceled'));
                         return;
                     }
                 } catch (e) {
@@ -2148,13 +2202,13 @@ document.addEventListener('DOMContentLoaded', () => {
                 }
             }
             await loadFolder();
-            setStatus(failed.length ? t('error') : t('ready'));
+            setStatus(() => (failed.length ? t('error') : t('ready')));
             if (failed.length) {
                 iAlert(`${t('uploadSomeFailed', failed.length)}\n\n${failed.slice(0, 10).join('\n')}${failed.length > 10 ? '\n...' : ''}`);
             }
         } catch (e) {
             console.error(e);
-            setStatus(t('error'));
+            setStatus(() => t('error'));
             iAlert(`${t('uploadFailed')}: ${friendlyError(e)}`);
         }
     }

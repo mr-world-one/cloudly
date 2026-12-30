@@ -116,7 +116,7 @@ function cancelUploadSession(uploadUrl) {
 }
 
 function signInSuperseded() {
-    const err = new Error('OAUTH_SUPERSEDED: the disk was disconnected, removed or signed in again while this sign-in was finishing; nothing was saved.');
+    const err = new Error('OAUTH_SUPERSEDED: the drive was disconnected, removed or signed in again while this sign-in was finishing; nothing was saved.');
     err.code = 'OAUTH_SUPERSEDED';
     return err;
 }

@@ -367,6 +367,7 @@ async function startOAuthServer() {
     const tryStart = async (port) => {
         return await startOAuthCallbackServer({
             port,
+            getLang: () => uiLang, // the browser page speaks the language of the app (CL-119)
             onCallback: async ({ providerId, params }) => {
                 try {
                     // The disk travels in state, "cloudly:<diskId>:<random>" (CL-010); the adapter
@@ -381,7 +382,7 @@ async function startOAuthServer() {
                         console.warn('[oauth] No adapter to complete auth for', diskId);
                         // Usually the disk was removed while its sign-in page was open. Say so in
                         // the browser instead of showing a success page for a sign-in that went nowhere.
-                        throw new Error('OAUTH_NO_DISK: this Cloudly disk no longer exists (it was probably removed), so nothing was connected. Add a disk in Cloudly and connect it again.');
+                        throw new Error('OAUTH_NO_DISK: this drive is no longer in Cloudly (it was probably removed), so nothing was connected. Add a drive in Cloudly and connect it.');
                     }
                     if (adapter.id !== providerId) {
                         throw new Error('OAUTH_STATE_INVALID: this answer came back for a different cloud than the sign-in Cloudly started, so it was ignored.');
@@ -1589,12 +1590,12 @@ const UI_TEXT = {
         saveFileTitle: 'Зберегти файл',
         saveDistributedTitle: 'Зберегти файл',
         saveFolderZipTitle: 'Зберегти папку як ZIP',
-        selectFileToUpload: 'Виберіть файл, щоб завантажити його в хмару',
+        selectFileToUpload: 'Оберіть файл, щоб вивантажити його в хмару',
         save: 'Зберегти',
         trayOpen: 'Відкрити Cloudly',
         trayExit: 'Вийти',
         exitTransfersMessage: 'Вийти з Cloudly й перервати передачі?',
-        exitTransfersDetail: 'Передач триває: {0}. Незавершене зупиниться: завантаження в хмару доведеться почати знову, а файл, що зберігається на комп’ютер, не збережеться.',
+        exitTransfersDetail: 'Передач триває: {0}. Незавершене зупиниться: вивантаження в хмару доведеться почати знову, а файл, що зберігається на комп’ютер, не збережеться.',
         exitStop: 'Вийти',
         exitKeep: 'Не виходити'
     }
