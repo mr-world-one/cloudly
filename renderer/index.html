@@ -14,7 +14,49 @@
 
     <header class="app-header">
         <div class="brand">
-            <img class="brand-logo" src="../assets/cloudly_logo.png" alt="Cloudly" />
+            <!-- CL-116: the logo as lines with round caps, traced from assets/cloudly_logo.png: the cloud
+                 outline (its base and its arcs) and the letters. Sharp at any size, no background. -->
+            <svg class="brand-logo" viewBox="142 465 532 306" role="img" aria-label="Cloudly">
+                <defs>
+                    <linearGradient id="logo-arcs-ink" gradientUnits="userSpaceOnUse" x1="150" y1="760" x2="670" y2="480">
+                        <stop offset="0" stop-color="#7c3aed"/><stop offset=".3" stop-color="#3f55dc"/><stop offset=".6" stop-color="#1a64c8"/><stop offset="1" stop-color="#22c4e0"/>
+                    </linearGradient>
+                    <linearGradient id="logo-base-ink" gradientUnits="userSpaceOnUse" x1="230" y1="0" x2="575" y2="0">
+                        <stop offset="0" stop-color="#8b3fe6"/><stop offset=".45" stop-color="#ec4899"/><stop offset="1" stop-color="#6e8ee2"/>
+                    </linearGradient>
+                    <linearGradient id="logo-letters-ink" gradientUnits="userSpaceOnUse" x1="190" y1="0" x2="672" y2="0">
+                        <stop offset="0" stop-color="#3f51d8"/><stop offset=".19" stop-color="#7c3aed"/><stop offset=".33" stop-color="#b03fc6"/><stop offset=".49" stop-color="#d9469e"/><stop offset=".66" stop-color="#9d44cf"/><stop offset=".8" stop-color="#4740c4"/><stop offset=".86" stop-color="#2a9fdc"/><stop offset="1" stop-color="#22c7dd"/>
+                    </linearGradient>
+                    <!-- the pink glow along the bottom of the letters -->
+                    <radialGradient id="logo-letters-glow" gradientUnits="userSpaceOnUse" cx="395" cy="748" r="175">
+                        <stop offset="0" stop-color="#ec4899" stop-opacity=".8"/><stop offset=".6" stop-color="#ec4899" stop-opacity=".3"/><stop offset="1" stop-color="#ec4899" stop-opacity="0"/>
+                    </radialGradient>
+                </defs>
+                <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+                    <g class="logo-letters" stroke-width="18">
+                        <g stroke="url(#logo-letters-ink)">
+                            <path d="M248.3 662 A30 30 0 1 0 248.3 708"/>
+                            <path d="M280 613 V715"/>
+                            <path d="M341 654 A31 31 0 1 0 341 716 A31 31 0 1 0 341 654"/>
+                            <path d="M401 655 V690 A25 25 0 0 0 451 690 M451 655 V715"/>
+                            <path d="M541 685 A30 30 0 1 0 481 685 A30 30 0 1 0 541 685 M541 624 V715"/>
+                            <path d="M575 624 V715"/>
+                            <path d="M605 655 L634 712 M663 655 L636 718 C629 738 621 756 600 758"/>
+                        </g>
+                        <g stroke="url(#logo-letters-glow)">
+                            <path d="M248.3 662 A30 30 0 1 0 248.3 708"/>
+                            <path d="M280 613 V715"/>
+                            <path d="M341 654 A31 31 0 1 0 341 716 A31 31 0 1 0 341 654"/>
+                            <path d="M401 655 V690 A25 25 0 0 0 451 690 M451 655 V715"/>
+                            <path d="M541 685 A30 30 0 1 0 481 685 A30 30 0 1 0 541 685 M541 624 V715"/>
+                            <path d="M575 624 V715"/>
+                            <path d="M605 655 L634 712 M663 655 L636 718 C629 738 621 756 600 758"/>
+                        </g>
+                    </g>
+                    <path class="logo-base" stroke="url(#logo-base-ink)" stroke-width="20" d="M570 759 H234"/>
+                    <path class="logo-arcs" stroke="url(#logo-arcs-ink)" stroke-width="20" d="M234 759 A79 79 0 0 1 233.4 601 A82 82 0 0 1 351.8 535.7 A120 120 0 0 1 574.9 592.1 A65 65 0 0 1 656.3 619.5"/>
+                </g>
+            </svg>
             <div class="brand-subtitle" data-i18n="brandSubtitle">Multi-cloud file browser</div>
         </div>
 
