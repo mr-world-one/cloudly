@@ -34,6 +34,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (key === 'transfer.reconstructingChunk') return t('reconstructingChunk', parts[1] || '', parts[2] || '');
         if (key === 'transfer.retrying') return t('retryingIn', parts[1] || '', parts.slice(2).join('/') || '');
         if (key === 'transfer.retryingNow') return t('retryingNow', parts.slice(1).join('/') || '');
+        if (key === 'transfer.preparingDrag') return t('preparingDragOf', parts.slice(1).join('/') || '');
+        if (key === 'transfer.readyToDrag') return t('readyToDragOf', parts.slice(1).join('/') || '');
         if (key === 'transfer.canceled') return t('canceled');
         if (key === 'transfer.error') return t('error');
 
@@ -432,6 +434,99 @@ document.addEventListener('DOMContentLoaded', () => {
     function diskForItem(item) {
         if (state.diskId === ALL_DRIVES_ID) return item._diskId || state.allCtx.activeDiskId;
         return state.diskId;
+    }
+
+    // Drag-out (CL-025). The OS drag (startDrag) has to start in dragstart, while the mouse
+    // button is held, so the file has to be on the disk by then: a small one is fetched once it
+    // is selected, any other on its first drag, and the page asks to drag it again once it is
+    // ready. The page's own drag is always canceled: it would carry nothing.
+    const DRAG_PREFETCH_MAX_BYTES = 20 * 1024 * 1024; // as in main
+    const DRAG_PREFETCH_DELAY_MS = 400;
+    const dragFiles = new Map(); // key -> { token } once fetched, { pending } while it is fetched
+    let dragPrefetchTimer = null;
+    let dragPrefetching = false;
+    let dragPrefetchWanted = null;
+
+    // version: its modified time and size, so that a copy of an older version is not dragged
+    function dragTarget(it) {
+        const disk = it && it.type === 'file' ? diskForItem(it) : null;
+        if (!disk) return null;
+        const size = it.isDistributed ? it._distributedTotalSize : it.size;
+        const version = `${it.modifiedTime || ''}/${typeof size === 'number' ? size : ''}`;
+        return { disk, size, version, key: `${disk}:${it.id}:${version}` };
+    }
+
+    // -> main's answer ({ ok, token } or why not), or null for an item that cannot be dragged
+    function prepareDrag(it, { quiet }) {
+        const target = dragTarget(it);
+        if (!target) return Promise.resolve(null);
+        const known = dragFiles.get(target.key);
+        if (known) return known.pending || Promise.resolve({ ok: true, token: known.token });
+        const pending = window.api.prepareDragFile(target.disk, it.id, { version: target.version, quiet })
+            .then((prep) => {
+                if (prep && prep.ok && prep.token) dragFiles.set(target.key, { token: prep.token });
+                else dragFiles.delete(target.key);
+                return prep;
+            }, (err) => {
+                dragFiles.delete(target.key);
+                throw err;
+            });
+        dragFiles.set(target.key, { pending });
+        return pending;
+    }
+
+    function prepareDragAndTell(it) {
+        setStatus(t('dragPreparing', it.name));
+        prepareDrag(it, { quiet: false }).then((prep) => {
+            if (prep && prep.ok && prep.token) setStatus(t('dragReady', it.name));
+            else if (prep && prep.error === 'EXPORT_NOT_SUPPORTED') setStatus(t('dragExportNotSupported'));
+            else setStatus(t('ready'));
+        }).catch((err) => {
+            console.error(err);
+            setStatus(friendlyError(err));
+        });
+    }
+
+    function onRowDragStart(e, it) {
+        e.preventDefault();
+        const target = dragTarget(it);
+        if (!target) return;
+        const known = dragFiles.get(target.key);
+        if (!(known && known.token)) { prepareDragAndTell(it); return; }
+        window.api.startFileDrag(known.token).then((r) => {
+            if (r && r.ok) return;
+            // main no longer has the copy (an old one is cleared away): fetched again
+            dragFiles.delete(target.key);
+            prepareDragAndTell(it);
+        }).catch((err) => {
+            console.error(err);
+            setStatus(friendlyError(err));
+        });
+    }
+
+    // A small file that alone is selected is fetched for a drag, one at a time.
+    function scheduleDragPrefetch() {
+        clearTimeout(dragPrefetchTimer);
+        if (state.selectedIds.size !== 1) return;
+        const id = [...state.selectedIds][0];
+        dragPrefetchTimer = setTimeout(() => prefetchForDrag(id), DRAG_PREFETCH_DELAY_MS);
+    }
+
+    function prefetchForDrag(id) {
+        if (state.selectedIds.size !== 1 || !state.selectedIds.has(id)) return;
+        if (dragPrefetching) { dragPrefetchWanted = id; return; }
+        const it = state.filteredItems.find(x => x.id === id);
+        const target = dragTarget(it);
+        if (!target || typeof target.size !== 'number' || target.size > DRAG_PREFETCH_MAX_BYTES || dragFiles.has(target.key)) return;
+        dragPrefetching = true;
+        prepareDrag(it, { quiet: true })
+            .catch(() => { /* a drag fetches it again, and says why it cannot */ })
+            .finally(() => {
+                dragPrefetching = false;
+                const next = dragPrefetchWanted;
+                dragPrefetchWanted = null;
+                if (next) prefetchForDrag(next);
+            });
     }
 
     function currentFolderId() {
@@ -954,27 +1049,10 @@ document.addEventListener('DOMContentLoaded', () => {
             const tr = document.createElement('tr');
             tr.dataset.id = it.id;
 
-            // enable drag-out for files
+            // drag-out of files (CL-025)
             if (it.type === 'file') {
                 tr.draggable = true;
-                tr.addEventListener('dragstart', async (e) => {
-                    try {
-                        const disk = diskForItem(it);
-                        if (!disk) return;
-
-                        setStatus(t('preparingDrag'));
-                        const prep = await window.api.prepareDragFile(disk, it.id);
-                        if (prep && prep.ok && prep.token) {
-                            // Required: setData to allow dragstart in some browsers
-                            try { e.dataTransfer.setData('text/plain', it.name || 'file'); } catch { /* ignore */ }
-                            await window.api.startFileDrag(prep.token);
-                        }
-                        setStatus(t('ready'));
-                    } catch (err) {
-                        console.error(err);
-                        setStatus(t('error'));
-                    }
-                });
+                tr.addEventListener('dragstart', (e) => onRowDragStart(e, it));
             }
 
             const tdName = document.createElement('td');
@@ -1032,6 +1110,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 else selectSingle(id);
 
                 updateSelectionUI();
+                scheduleDragPrefetch();
             });
 
             tr.addEventListener('contextmenu', (e) => {

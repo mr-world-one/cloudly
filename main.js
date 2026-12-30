@@ -7,7 +7,7 @@ const dotenv = require('dotenv');
 const archiver = require('archiver');
 const { pipeline, finished } = require('stream/promises');
 const { once } = require('events');
-const { Readable, Transform } = require('stream');
+const { Readable, Transform, PassThrough } = require('stream');
 const sanitizeFilename = require('sanitize-filename');
 const mime = require('mime-types');
 
@@ -848,16 +848,43 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
     }
 });
 
-ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, { disk, fileId }) => {
-    const key = `${disk}:${fileId}`;
+// Drag-out (CL-025): the OS drag has to start while the mouse button is held, so the page has
+// the file fetched beforehand: a small one once it is selected (quiet: no transfer shown, and
+// only up to DRAG_PREFETCH_MAX_BYTES), any other on its first drag. version (its modified time
+// and size) keeps a copy of an older version of the file from being dragged. The same file
+// asked for twice at once is fetched once.
+const DRAG_PREFETCH_MAX_BYTES = 20 * 1024 * 1024;
+const dragPreparing = new Map();
+
+ipc.handle('prepare-drag-file', {
+    disk: f.diskId,
+    fileId: f.itemId,
+    version: f.optional(f.text(200), ''),
+    quiet: f.optional(f.bool, false)
+}, async (_, { disk, fileId, version, quiet }) => {
+    const key = `${disk}:${fileId}:${version}`;
     const existing = dragCache.get(key);
     if (existing && existing.path && fs.existsSync(existing.path)) {
         return { ok: true, token: existing.token, name: existing.name };
     }
+    if (dragPreparing.has(key)) return dragPreparing.get(key);
+    const preparing = prepareDragFile({ disk, fileId, key, quiet });
+    dragPreparing.set(key, preparing);
+    try {
+        return await preparing;
+    } finally {
+        dragPreparing.delete(key);
+    }
+});
 
+async function prepareDragFile({ disk, fileId, key, quiet }) {
     const jobId = newJob();
+    if (quiet) jobs.get(jobId).quiet = true;
     let tmpPath = null;
     let dl = null;
+    // a quiet fetch shows no transfer: the user did not ask for one
+    const progress = (payload) => { if (!quiet) sendProgress(payload); };
+    const tooBig = (size) => quiet && !(Number.isFinite(size) && size <= DRAG_PREFETCH_MAX_BYTES);
 
     try {
         dl = await openDownload(disk, fileId, jobId, 'drag');
@@ -870,27 +897,31 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
             dl = null;
             const manifest = await vfs.loadManifestByFileId(disk, fileId);
             shownName = manifest.displayName || 'file';
+            if (tooBig(manifest.size)) { finishJob(jobId); return { ok: false, tooBig: true }; }
             tmpPath = uniqueTempPath(shownName);
             const total = manifest.size;
             let transferred = 0;
-            sendProgress({ jobId, label: `Preparing drag ${shownName}`, transferred, total, done: false });
+            const label = `I18N:transfer.preparingDrag/${shownName}`;
+            progress({ jobId, label, transferred, total, done: false });
             await vfs.reconstructDistributedToFile(manifest, tmpPath, {
                 isCanceled: () => isJobCanceled(jobId),
                 onChunk: (ch) => {
                     transferred += ch.size;
-                    sendProgress({ jobId, label: `Preparing drag ${shownName}`, transferred, total, done: false });
+                    progress({ jobId, label, transferred, total, done: false });
                 }
             });
         } else {
+            if (tooBig(dl.meta.size)) { finishJob(jobId); return { ok: false, tooBig: true }; }
             tmpPath = uniqueTempPath(shownName);
-            sendProgress({ jobId, label: `Preparing drag ${shownName}`, transferred: 0, total: dl.meta.size, done: false });
+            const label = `I18N:transfer.preparingDrag/${shownName}`;
+            progress({ jobId, label, transferred: 0, total: dl.meta.size, done: false });
             const out = fs.createWriteStream(tmpPath);
-            const prog = createProgressStream({ jobId, label: `Preparing drag ${shownName}`, totalBytes: dl.meta.size });
+            const prog = quiet ? new PassThrough() : createProgressStream({ jobId, label, totalBytes: dl.meta.size });
             await pipeline(dl.stream, dl.watchdog.activityTap(), prog, out);
         }
 
         markFromInternet(tmpPath);
-        sendProgress({ jobId, label: `Ready to drag ${shownName}`, done: true });
+        progress({ jobId, label: `I18N:transfer.readyToDrag/${shownName}`, done: true });
         finishJob(jobId);
 
         // The page names this file to start-file-drag by the token, never by its path (CL-014).
@@ -913,7 +944,7 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
 
         if (msg.includes('CANCELED')) {
             discardTemp(tmpPath);
-            sendProgress({ jobId, label: 'Canceled', done: true });
+            progress({ jobId, label: 'I18N:transfer.canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
@@ -921,19 +952,19 @@ ipc.handle('prepare-drag-file', { disk: f.diskId, fileId: f.itemId }, async (_, 
         // Friendly error for Google export limitations
         if ((e && e.code === 'EXPORT_NOT_SUPPORTED') || msg.includes('conversion is not supported')) {
             discardTemp(tmpPath);
-            sendProgress({ jobId, label: 'Error', error: 'This file type cannot be exported for drag/download.', done: true });
+            progress({ jobId, label: 'I18N:transfer.error', error: 'This file type cannot be exported for drag/download.', done: true });
             finishJob(jobId);
             return { ok: false, error: 'EXPORT_NOT_SUPPORTED', jobId };
         }
 
         discardTemp(tmpPath);
-        sendProgress({ jobId, label: 'Error', error: msg, done: true });
+        progress({ jobId, label: 'I18N:transfer.error', error: msg, done: true });
         finishJob(jobId);
         throw e;
     } finally {
         closeDownload(dl);
     }
-});
+}
 
 ipc.handle('start-file-drag', { token: f.hex(32) }, async (event, { token }) => {
     // Only a file that prepare-drag-file downloaded: startDrag hands the OS whatever file
@@ -985,9 +1016,11 @@ ipc.handle('remove-disk', { diskId: f.diskId }, async (_, { diskId }) => {
     // Not while a transfer runs (CL-064): it would go on with the old adapter or fail with a
     // misleading error, and a failed distributed upload could not remove its parts there.
     // Every job counts: a distributed file, a ZIP or the duplicate search may use any disk.
-    if (jobs.size > 0) {
+    // Not a quiet fetch for a drag the user does not see (CL-025): it is canceled instead.
+    if ([...jobs.values()].some(j => !j.quiet)) {
         throw Object.assign(new Error(`DISK_BUSY: ${diskId} cannot be removed while a transfer runs`), { code: 'DISK_BUSY' });
     }
+    for (const j of jobs.values()) j.canceled = true;
     // Disconnects the account too (see VirtualFS.removeDisk); throws if that fails.
     const idx = await vfs.removeDisk(diskId);
     if (idx !== -1) {

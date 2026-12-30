@@ -76,7 +76,11 @@
             openingBrowser: 'Opening browser...',
             disconnecting: 'Disconnecting...',
             uploading: 'Uploading...',
-            preparingDrag: 'Preparing drag...',
+            dragPreparing: 'Getting "{0}" ready to drag… Drag it again once it is ready.',
+            dragReady: '"{0}" is ready: drag it again.',
+            dragExportNotSupported: 'This file type cannot be exported, so it cannot be dragged.',
+            preparingDragOf: 'Getting ready to drag: {0}',
+            readyToDragOf: 'Ready to drag: {0}',
             cancelRequested: 'Cancel requested',
 
             // Context menu
@@ -243,7 +247,11 @@
             openingBrowser: 'Відкриття браузера...',
             disconnecting: 'Відключення...',
             uploading: 'Завантаження...',
-            preparingDrag: 'Підготовка перетягування...',
+            dragPreparing: 'Готую «{0}» до перетягування… Коли буде готово, перетягніть його ще раз.',
+            dragReady: '«{0}» готовий: перетягніть його ще раз.',
+            dragExportNotSupported: 'Цей тип файлу не експортується, тож його не можна перетягнути.',
+            preparingDragOf: 'Готую до перетягування: {0}',
+            readyToDragOf: 'Можна перетягувати: {0}',
             cancelRequested: 'Запит на скасування надіслано',
 
             // Context menu

@@ -19,7 +19,8 @@ contextBridge.exposeInMainWorld('api', {
     deleteItem: (disk, itemId) => ipcRenderer.invoke('delete-item', { disk, itemId }),
     deleteDistributed: (disk, manifestFileId) => ipcRenderer.invoke('delete-distributed', { disk, manifestFileId }),
 
-    prepareDragFile: (disk, fileId) => ipcRenderer.invoke('prepare-drag-file', { disk, fileId }),
+    // opts: { version: the file's modified time and size, quiet: a fetch the user did not ask for } (CL-025)
+    prepareDragFile: (disk, fileId, opts = {}) => ipcRenderer.invoke('prepare-drag-file', { disk, fileId, version: typeof opts.version === 'string' ? opts.version : undefined, quiet: opts.quiet === true }),
     // token: from prepareDragFile; main never takes a path from the page (CL-014)
     startFileDrag: (token) => ipcRenderer.invoke('start-file-drag', { token }),
 
