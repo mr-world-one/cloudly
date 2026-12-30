@@ -461,11 +461,52 @@ function createTray() {
     });
 }
 
-// Token saves run in the background (CL-011): let them finish, but do not wait for ever.
+// How long Exit waits for the transfers it stopped to remove their partial files (CL-107).
+const EXIT_CANCEL_WAIT_MS = 3000;
+let exitAsking = false;
+
+// Exit while transfers run asks first: one click must not throw away an upload of hours
+// (CL-107). Not at the end of a Windows session: there is no time to ask. The transfers it
+// stops get a moment to remove their partial files; a failed distributed upload is cleaned up
+// at the next start (CL-085). Token saves run in the background (CL-011): they get to finish,
+// but Exit does not wait for ever.
 async function exitApp() {
-    if (quitting === 'exiting') return;
+    // the end of a Windows session goes on also while the question is shown
+    if (quitting === 'exiting' || (exitAsking && quitting !== true)) return;
+    const running = [...jobs.values()].filter(j => !j.quiet).length; // not a drag's quiet fetch (CL-025)
+    if (running > 0 && quitting !== true) {
+        exitAsking = true;
+        let stop = false;
+        try {
+            const opts = {
+                type: 'warning',
+                title: 'Cloudly',
+                message: uiText('exitTransfersMessage'),
+                detail: uiText('exitTransfersDetail').replace('{0}', String(running)),
+                buttons: [uiText('exitStop'), uiText('exitKeep')],
+                defaultId: 1,
+                cancelId: 1,
+                noLink: true
+            };
+            // over the window when it is shown; with the window hidden or minimized, on its own
+            const parent = win && !win.isDestroyed() && win.isVisible() && !win.isMinimized() ? win : null;
+            const { response } = parent ? await dialog.showMessageBox(parent, opts) : await dialog.showMessageBox(opts);
+            stop = response === 0;
+        } catch (e) {
+            console.error('[exit] the question could not be shown', e);
+        } finally {
+            exitAsking = false;
+        }
+        if (!stop) return;
+    }
     quitting = 'exiting';
-    await Promise.race([tokenStore.flush(), new Promise(resolve => setTimeout(resolve, 5000))]);
+    for (const j of jobs.values()) j.canceled = true;
+    const wait = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+    const transfersEnded = (async () => {
+        const until = Date.now() + EXIT_CANCEL_WAIT_MS;
+        while (jobs.size > 0 && Date.now() < until) await wait(50);
+    })();
+    await Promise.all([Promise.race([tokenStore.flush(), wait(5000)]), transfersEnded]);
     app.exit();
 }
 
@@ -1536,7 +1577,11 @@ const UI_TEXT = {
         selectFileToUpload: 'Choose a file to upload to the cloud',
         save: 'Save',
         trayOpen: 'Open Cloudly',
-        trayExit: 'Exit'
+        trayExit: 'Exit',
+        exitTransfersMessage: 'Exit Cloudly and stop the transfers?',
+        exitTransfersDetail: 'Transfers under way: {0}. What is not finished stops: an upload to the cloud has to be started again, and a file being saved to the computer is not saved.',
+        exitStop: 'Exit',
+        exitKeep: 'Don\u2019t exit'
     },
     uk: {
         saveFileTitle: 'Зберегти файл',
@@ -1545,7 +1590,11 @@ const UI_TEXT = {
         selectFileToUpload: 'Виберіть файл, щоб завантажити його в хмару',
         save: 'Зберегти',
         trayOpen: 'Відкрити Cloudly',
-        trayExit: 'Вийти'
+        trayExit: 'Вийти',
+        exitTransfersMessage: 'Вийти з Cloudly й перервати передачі?',
+        exitTransfersDetail: 'Передач триває: {0}. Незавершене зупиниться: завантаження в хмару доведеться почати знову, а файл, що зберігається на комп’ютер, не збережеться.',
+        exitStop: 'Вийти',
+        exitKeep: 'Не виходити'
     }
 };
 let uiLang = 'en';
