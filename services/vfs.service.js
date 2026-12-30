@@ -419,12 +419,13 @@ class VirtualFS {
     // 'rename' (default) keeps both, 'fail' rejects with code NAME_CONFLICT, 'replace'
     // overwrites. Google Drive allows duplicate names, so there a new file never touches
     // an existing one whatever the value.
-    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal, conflictBehavior }) {
+    // onRetry({ waitMs }): the provider tries a request of the upload again (CL-080).
+    async uploadStream(disk, { folderId = 'root', name, mimeType, size, stream, signal, conflictBehavior, onRetry }) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(folderId, 'folder id');
         const adapter = this._adapterFor(disk, 'uploadStream', 'Upload');
         // stallTimeoutMs: a connection that takes no data that long fails the request (CL-060)
-        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior, stallTimeoutMs: this.stallTimeoutMs });
+        return await adapter.uploadStream({ folderId, name, mimeType, size, stream, signal, conflictBehavior, stallTimeoutMs: this.stallTimeoutMs, onRetry });
     }
 
     // A new folder in parentId. If the name is taken, OneDrive picks a free one and Google
@@ -593,7 +594,9 @@ class VirtualFS {
                 try {
                     const up = await this.uploadStream(disk, {
                         folderId, name: itemName, mimeType, size: body.length, stream: Readable.from(body), signal,
-                        conflictBehavior: attempt === 0 ? 'fail' : 'replace'
+                        conflictBehavior: attempt === 0 ? 'fail' : 'replace',
+                        // the provider's own tries within this one (CL-080)
+                        onRetry: typeof onRetry === 'function' ? ({ waitMs }) => onRetry({ part, waitMs, diskId: disk }) : undefined
                     });
                     return { diskId: disk, up };
                 } catch (e) {
@@ -601,9 +604,13 @@ class VirtualFS {
                     // must not go on with another account), and not when the cloud refused the
                     // request itself: it would refuse it again (CL-090).
                     if ((signal && signal.aborted) || (e && (e.code === 'AUTH_CHANGED' || e.permanent)) || attempt >= this.partRetryDelaysMs.length) throw e;
+                    // The provider spent its own tries on it for minutes already (CL-080): not
+                    // once more on this disk, only on another one.
+                    const spent = !!(e && e.exhausted);
+                    failsHere = spent ? Math.max(failsHere + 1, 2) : failsHere + 1;
+                    const next = nextDisk(e, disk, failsHere);
+                    if (!next || (spent && next === disk)) throw e;
                     retried = true;
-                    const next = nextDisk(e, disk, ++failsHere);
-                    if (!next) throw e;
                     // A disk that can take no more (isDiskOut) is left at once; any other failure waits.
                     const waitMs = next !== disk && isDiskOut(e) ? 0 : this.partRetryDelaysMs[attempt];
                     console.warn(`[vfs] ${itemName} could not be uploaded to ${disk} (${errMessage(e)}); trying again${next !== disk ? ` on ${next}` : ''} in ${waitMs} ms`);

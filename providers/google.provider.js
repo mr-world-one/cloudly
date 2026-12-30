@@ -5,7 +5,66 @@ const { resolveOAuthValue, getOAuthConfig, devEnv } = require('../services/confi
 const { newSignIn, takePendingSignIn } = require('../services/oauth-signin.js');
 const { Readable } = require('stream');
 const { createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
-const { transferStalled, uploadSizeMismatch, SLICE_BYTES, CANCEL_GRACE_MS } = require('../services/upload-request.js');
+const { sendBuffer, transferStalled, uploadSizeMismatch, parseRetryAfter, abortableSleep, takeBytes, gaveUpAfter, SLICE_BYTES, CANCEL_GRACE_MS } = require('../services/upload-request.js');
+
+// A file larger than this goes up in a resumable session; a smaller one in one multipart request
+// (Drive docs: multipart for small files, resumable for large ones and unreliable connections).
+// A dropped connection costs a session only the chunk under way: Drive says which bytes it has,
+// and the upload goes on from there (CL-080).
+const RESUMABLE_FROM_BYTES = 5 * 1024 * 1024;
+// Drive docs: every chunk but the last is a multiple of 256 KiB.
+const RESUMABLE_CHUNK_BYTES = 40 * 256 * 1024; // 10 MiB
+const UPLOAD_URL = 'https://www.googleapis.com/upload/drive/v3/files';
+const UPLOAD_FIELDS = 'id,name,mimeType,size,modifiedTime,webViewLink';
+// Drive docs: try again on 5xx and 429 with exponential backoff; 403 rate limits as well.
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+// The global fetch of Electron's Node, looked up at each call.
+const fetchFn = (...args) => fetch(...args);
+
+// "Range: bytes=0-N" of a 308 answer: the next byte Drive expects. No header: none arrived yet.
+function nextExpectedByte(resp) {
+    const m = /^bytes=0-(\d+)$/.exec(String(resp.headers.get('range') || '').trim());
+    return m ? Number(m[1]) + 1 : 0;
+}
+
+function uploadedFile(json, size, providerId) {
+    if (!json || !json.id) throw new Error('Drive upload response does not describe the uploaded file');
+    return {
+        id: json.id,
+        name: json.name,
+        type: 'file',
+        provider: providerId,
+        mimeType: json.mimeType,
+        size: json.size ? Number(json.size) : size,
+        modifiedTime: json.modifiedTime,
+        webViewLink: json.webViewLink
+    };
+}
+
+// The error of a refused request of a resumable upload, with what the caller needs to know:
+// code NOT_ENOUGH_SPACE or INSUFFICIENT_PERMISSIONS, retryable (and retryAfterMs) for a
+// passing trouble, permanent for a request Drive will refuse again (CL-090).
+async function driveUploadError(op, resp) {
+    const text = await resp.text().catch(() => '');
+    let apiError = null;
+    try { apiError = JSON.parse(text).error || null; } catch { /* not JSON */ }
+    const reasons = (apiError && Array.isArray(apiError.errors) ? apiError.errors : []).map(e => e && e.reason);
+    const message = (apiError && apiError.message) || text.slice(0, 300) || resp.statusText;
+    const err = new Error(`Drive ${op} failed: ${resp.status} ${message}`);
+    err.status = resp.status;
+    if (reasons.includes('storageQuotaExceeded')) {
+        err.message = 'NOT_ENOUGH_SPACE: the Google Drive storage of this account is full';
+        err.code = 'NOT_ENOUGH_SPACE';
+    } else if (reasons.includes('insufficientPermissions') || reasons.includes('insufficientFilePermissions')) {
+        err.code = 'INSUFFICIENT_PERMISSIONS';
+    } else if (RETRYABLE_STATUS.has(resp.status) || (resp.status === 403 && reasons.some(r => /rateLimitExceeded/i.test(String(r))))) {
+        err.retryable = true;
+        err.retryAfterMs = parseRetryAfter(resp.headers.get('retry-after'));
+    } else if (UPLOAD_REJECTED_STATUS.has(resp.status)) {
+        err.permanent = true;
+    }
+    return err;
+}
 
 // The upload body in slices, each taken only when the request asks for the next: their pace
 // follows the socket even for a source that comes as one big chunk (a distributed part is one
@@ -139,6 +198,13 @@ class GoogleProvider extends CloudProvider {
         this._authEpoch = 0;
         this.tokenTimeoutMs = 20000; // per try: google-auth-library tries a token request a few times
         this.requestTimeoutMs = 20000; // per try of a call that is not a transfer, see _meta
+        // A request of a resumable upload that does not go through is tried that many times,
+        // with pauses of 1, 2, 4 ... up to 60 s: about 4 min in all, as a Wi-Fi or VPN reconnect
+        // takes; no new try once uploadRetryBudgetMs have passed since its first failure (CL-080).
+        this.uploadAttempts = 10;
+        this.retryBaseDelayMs = 1000;
+        this.retryMaxDelayMs = 60000;
+        this.uploadRetryBudgetMs = 5 * 60 * 1000;
 
         // accountKey identifies a specific connected account instance (e.g., google-1, google-2)
         this.accountKey = (options && options.accountKey) ? String(options.accountKey) : '';
@@ -422,13 +488,14 @@ class GoogleProvider extends CloudProvider {
     // TRANSFER_STALLED. Cancel aborts it at once while the body is going out; after that the
     // file may be made already and only the answer tells, so it is awaited a little longer, as
     // sendBuffer does.
-    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS }) {
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, onRetry }) {
         this._ensureConfigured();
         if (!Number.isSafeInteger(size) || size < 0) {
             throw new Error('Google uploadStream requires the size in bytes');
         }
         this._ensureConnected();
         if (signal && signal.aborted) throw signal.reason;
+        if (size > RESUMABLE_FROM_BYTES) return this._uploadResumable({ folderId, name, mimeType, stream, size, signal, stallTimeoutMs, onRetry });
 
         const watchdog = createTransferWatchdog({ stallTimeoutMs, label: 'upload' });
         let bodyOut = false;
@@ -485,6 +552,204 @@ class GoogleProvider extends CloudProvider {
             watchdog.dispose();
             if (signal) signal.removeEventListener('abort', onCancel);
         }
+    }
+
+    // A resumable upload (CL-080): a session, then the file in chunks of RESUMABLE_CHUNK_BYTES.
+    // A chunk is sent only once more data follows it, and the last one only after the stream
+    // has ended with exactly `size` bytes: Drive makes the file when the last byte arrives, so
+    // a file that changed while it was read makes none (CL-082). An abandoned session makes no
+    // file either and expires on its own. onRetry({ waitMs }): a request is tried again.
+    async _uploadResumable({ folderId, name, mimeType, stream, size, signal, stallTimeoutMs, onRetry }) {
+        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs, api: this._api, onRetry };
+        const sessionUrl = await this._startUploadSession({ folderId, name, mimeType: mimeType || 'application/octet-stream', size }, net);
+        const queue = [];
+        let queued = 0;
+        let received = 0;
+        let offset = 0; // bytes Drive has
+        for await (const chunk of stream) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (buf.length === 0) continue;
+            received += buf.length;
+            if (received > size) throw uploadSizeMismatch(received, size);
+            queue.push(buf);
+            queued += buf.length;
+            while (queued > RESUMABLE_CHUNK_BYTES) {
+                const piece = takeBytes(queue, RESUMABLE_CHUNK_BYTES);
+                queued -= piece.length;
+                await this._sendChunk(sessionUrl, piece, offset, size, net);
+                offset += piece.length;
+            }
+        }
+        if (received !== size) throw uploadSizeMismatch(received, size);
+        return this._sendChunk(sessionUrl, takeBytes(queue, queued), offset, size, net);
+    }
+
+    // The access token for a request of an upload, from the client it began with: a disconnect
+    // or another sign-in on this disk ends the upload (AUTH_CHANGED), it must not go on with
+    // another account. renew: the token was refused (401), get a new one. A refresh that does
+    // not reach Google is tried again like any request of the upload.
+    async _uploadToken(net, renew = false) {
+        if (!net.api || this._api !== net.api) {
+            throw Object.assign(new Error('AUTH_CHANGED: Google Drive was disconnected or signed in again while this upload was under way. Try again.'), { code: 'AUTH_CHANGED' });
+        }
+        try {
+            if (renew) await net.api.client.refreshAccessToken();
+            const { token } = await net.api.client.getAccessToken();
+            if (!token) throw new Error('Google Drive gave no access token');
+            return token;
+        } catch (e) {
+            if (e && typeof e === 'object' && !e.response && !isInvalidGrant(e)) e.retryable = true;
+            this._handleAuthError(e);
+        }
+    }
+
+    // One request of an upload. A failure of the connection itself (dropped, stalled) is marked
+    // retryable; the user's Cancel is not.
+    async _send(url, opts, net) {
+        try {
+            return await sendBuffer(fetchFn, url, { ...opts, redirect: 'manual', signal: net.signal, stallTimeoutMs: net.stallTimeoutMs, answerTimeoutMs: net.answerTimeoutMs });
+        } catch (e) {
+            if (!(net.signal && net.signal.aborted) && e && typeof e === 'object') e.retryable = true;
+            throw e;
+        }
+    }
+
+    // Tries of one request of an upload. send({ renew }) makes one try and returns its result or
+    // throws. An error marked retryable is tried again after a pause; a refused token (401) is
+    // renewed once, at once; anything else ends the upload.
+    async _retryUpload(what, net, send) {
+        let lastError = null;
+        let firstFailAt = 0;
+        let renewed = false;
+        let tries = 0;
+        for (let attempt = 1; attempt <= this.uploadAttempts; attempt++) {
+            const renew = !!(lastError && lastError.status === 401);
+            if (attempt > 1 && !renew) {
+                if (!firstFailAt) firstFailAt = Date.now();
+                else if (Date.now() - firstFailAt > this.uploadRetryBudgetMs) break;
+                const waitMs = this._uploadRetryDelay(attempt - 1, lastError);
+                console.warn(`[GoogleProvider] ${what} did not go through (${lastError && lastError.message}); trying again in ${waitMs} ms`);
+                if (typeof net.onRetry === 'function') net.onRetry({ waitMs });
+                await abortableSleep(waitMs, net.signal);
+                if (waitMs > 0 && typeof net.onRetry === 'function') net.onRetry({ waitMs: 0 });
+            }
+            tries = attempt;
+            try {
+                return await send({ renew });
+            } catch (e) {
+                if (net.signal && net.signal.aborted) throw e;
+                if (e && e.status === 401 && !renewed) { renewed = true; lastError = e; continue; }
+                if (!(e && e.retryable)) throw e;
+                lastError = e;
+            }
+        }
+        throw gaveUpAfter(`Drive ${what}`, tries, lastError);
+    }
+
+    _uploadRetryDelay(retryNo, err) {
+        const backoff = this.retryBaseDelayMs * 2 ** (retryNo - 1);
+        const asked = err && Number.isFinite(err.retryAfterMs) ? err.retryAfterMs : 0;
+        return Math.min(this.retryMaxDelayMs, Math.max(backoff, asked));
+    }
+
+    // -> the session URL. Drive docs: POST the metadata with uploadType=resumable; the session
+    // URL comes in Location. A session makes no file, so asking again is safe.
+    async _startUploadSession({ folderId, name, mimeType, size }, net) {
+        const meta = { name: name || 'upload.bin', ...(folderId && folderId !== 'root' ? { parents: [folderId] } : {}) };
+        return this._retryUpload('upload session', net, async ({ renew }) => {
+            const resp = await this._send(`${UPLOAD_URL}?uploadType=resumable&fields=${UPLOAD_FIELDS}`, {
+                method: 'POST',
+                headers: {
+                    Authorization: `Bearer ${await this._uploadToken(net, renew)}`,
+                    'Content-Type': 'application/json; charset=UTF-8',
+                    'X-Upload-Content-Type': mimeType,
+                    'X-Upload-Content-Length': String(size)
+                },
+                body: JSON.stringify(meta)
+            }, net);
+            if (!resp.ok) throw await driveUploadError('upload session', resp);
+            // The session URL gets the access token: only Drive's own upload address.
+            let u = null;
+            try { u = new URL(resp.headers.get('location')); } catch { /* not a URL */ }
+            const want = new URL(UPLOAD_URL);
+            if (!u || u.origin !== want.origin || u.pathname !== want.pathname || u.username || u.password) {
+                throw Object.assign(new Error('Drive did not return an upload session address'), { code: 'UPLOAD_BAD_SESSION' });
+            }
+            return u.href;
+        });
+    }
+
+    // Sends bytes [start, start + buf.length) of the file. -> the uploaded file after the last
+    // chunk, else null. A try that fails may still have reached Drive (only its answer lost):
+    // the next one first asks which bytes Drive has, and goes on from there. Drive keeps whole
+    // 256 KiB blocks, so after an interrupted chunk it may have only part of it.
+    async _sendChunk(sessionUrl, buf, start, size, net) {
+        const end = start + buf.length; // exclusive
+        const isLast = end === size;
+        const tooEarly = () => Object.assign(new Error(`UPLOAD_SESSION_OUT_OF_SYNC: Drive finished the upload at byte ${end} of ${size}, before its last chunk`), { code: 'UPLOAD_SESSION_OUT_OF_SYNC' });
+        let pos = start; // the first byte of this chunk Drive does not have
+        let ask = false;
+        return this._retryUpload(`upload of bytes ${start}-${end - 1}`, net, async ({ renew }) => {
+            let renewNow = renew;
+            const token = async () => { const t = await this._uploadToken(net, renewNow); renewNow = false; return t; };
+            for (;;) {
+                if (ask) {
+                    const at = await this._uploadStatus(sessionUrl, size, net, token);
+                    if (at.file) {
+                        if (!isLast) throw tooEarly();
+                        return at.file;
+                    }
+                    if (at.next < start || at.next > end) {
+                        throw Object.assign(new Error(`UPLOAD_SESSION_OUT_OF_SYNC: Drive expects byte ${at.next}, this chunk is bytes ${start}-${end - 1}`), { code: 'UPLOAD_SESSION_OUT_OF_SYNC' });
+                    }
+                    pos = at.next;
+                    ask = false;
+                    if (pos === end && !isLast) return null;
+                }
+                ask = true; // until this try's answer says otherwise
+                const resp = await this._send(sessionUrl, {
+                    method: 'PUT',
+                    headers: { Authorization: `Bearer ${await token()}`, 'Content-Range': `bytes ${pos}-${end - 1}/${size}` },
+                    body: buf.subarray(pos - start),
+                    makes: isLast // the last byte makes the file
+                }, net);
+                if (resp.status === 200 || resp.status === 201) {
+                    if (!isLast) throw tooEarly();
+                    return uploadedFile(await resp.json(), size, this.id);
+                }
+                if (resp.status === 308) {
+                    const next = nextExpectedByte(resp);
+                    if (next === end && !isLast) return null;
+                    if (next > pos && next < end) { pos = next; ask = false; continue; } // Drive kept part of it: send the rest
+                    throw Object.assign(new Error(`Drive has bytes up to ${next} after a chunk to byte ${end}`), { retryable: true });
+                }
+                const err = await driveUploadError('upload', resp);
+                if (resp.status === 404 || resp.status === 410) {
+                    // Drive docs: the session expired; only a new one helps
+                    err.code = 'UPLOAD_SESSION_GONE';
+                    delete err.permanent;
+                }
+                throw err;
+            }
+        });
+    }
+
+    // Drive docs: an empty PUT with "Content-Range: bytes */size" -> 308 and the bytes Drive
+    // has, or 200/201 and the file once it has them all. -> { next } or { file }
+    async _uploadStatus(sessionUrl, size, net, token) {
+        const resp = await this._send(sessionUrl, {
+            method: 'PUT',
+            headers: { Authorization: `Bearer ${await token()}`, 'Content-Range': `bytes */${size}` },
+            body: Buffer.alloc(0)
+        }, net);
+        if (resp.status === 308) return { next: nextExpectedByte(resp) };
+        if (resp.status === 200 || resp.status === 201) return { file: uploadedFile(await resp.json(), size, this.id) };
+        const err = await driveUploadError('upload status', resp);
+        if (resp.status === 404 || resp.status === 410) {
+            err.code = 'UPLOAD_SESSION_GONE';
+            delete err.permanent;
+        }
+        throw err;
     }
 
     async rename(fileId, newName) {

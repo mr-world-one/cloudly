@@ -1,7 +1,7 @@
 const { CloudProvider } = require('./cloud-provider.js');
 const crypto = require('crypto');
 const { resolveOAuthValue, getOAuthConfig, devEnv } = require('../services/config.js');
-const { sendBuffer, uploadSizeMismatch } = require('../services/upload-request.js');
+const { sendBuffer, uploadSizeMismatch, parseRetryAfter, abortableSleep, takeBytes, gaveUpAfter } = require('../services/upload-request.js');
 const { DEFAULT_STALL_TIMEOUT_MS } = require('../services/stream-utils.js');
 
 // The global fetch of Electron's Node, looked up at each call.
@@ -56,7 +56,6 @@ const CONFLICT_BEHAVIORS = new Set(['rename', 'fail', 'replace']);
 // Upload session fragments. Graph docs: every range except the last MUST be a multiple of
 // 320 KiB, each request must be under 60 MiB, 5-10 MiB is recommended.
 const SESSION_FRAGMENT_BYTES = 32 * 320 * 1024; // 10 MiB
-const FRAGMENT_ATTEMPTS = 5;
 // Graph docs: retry connection interruptions and 5xx with exponential backoff; 429 is
 // Graph's throttling answer and carries Retry-After.
 const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
@@ -66,47 +65,6 @@ function uploadError(code, message) {
     const err = new Error(`${code}: ${message}`);
     err.code = code;
     return err;
-}
-
-// Retry-After is either seconds or an HTTP date. Returns ms, or NaN if absent or invalid.
-function parseRetryAfter(value) {
-    if (value === null || value === undefined || value === '') return NaN;
-    const s = String(value).trim();
-    if (/^\d+$/.test(s)) return Number(s) * 1000;
-    const at = Date.parse(s);
-    return Number.isFinite(at) ? Math.max(0, at - Date.now()) : NaN;
-}
-
-function abortableSleep(ms, signal) {
-    return new Promise((resolve, reject) => {
-        const abortReason = () => signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' });
-        if (signal && signal.aborted) return reject(abortReason());
-        const onAbort = () => { clearTimeout(timer); reject(abortReason()); };
-        const timer = setTimeout(() => {
-            if (signal) signal.removeEventListener('abort', onAbort);
-            resolve();
-        }, ms);
-        if (signal) signal.addEventListener('abort', onAbort, { once: true });
-    });
-}
-
-// Removes exactly n bytes from the front of a queue of buffers (n <= queued bytes).
-function takeBytes(queue, n) {
-    const parts = [];
-    let need = n;
-    while (need > 0) {
-        const head = queue[0];
-        if (head.length <= need) {
-            parts.push(head);
-            queue.shift();
-            need -= head.length;
-        } else {
-            parts.push(head.subarray(0, need));
-            queue[0] = head.subarray(need);
-            need = 0;
-        }
-    }
-    return parts.length === 1 ? parts[0] : Buffer.concat(parts, n);
 }
 
 async function graphUploadError(op, resp) {
@@ -193,6 +151,11 @@ class OneDriveProvider extends CloudProvider {
         // Pacing of upload fragment retries (instance fields so tests can shorten them).
         this.retryBaseDelayMs = 1000;
         this.retryMaxDelayMs = 60000;
+        // A range of an upload session that does not go through is tried that many times, with
+        // pauses of 1, 2, 4 ... up to 60 s: about 4 min in all, as a Wi-Fi or VPN reconnect takes.
+        // No new try once uploadRetryBudgetMs have passed since its first failure (CL-080).
+        this.uploadAttempts = 10;
+        this.uploadRetryBudgetMs = 5 * 60 * 1000;
     }
 
     _ensureConfigured() {
@@ -472,7 +435,8 @@ class OneDriveProvider extends CloudProvider {
     // name: a lookup can find an older item, or one in another folder.
     // Every request of an upload is watched: a connection that takes no data for stallTimeoutMs,
     // or gives no answer for twice that after the last byte, fails or retries (CL-060).
-    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, conflictBehavior = 'rename', stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS }) {
+    // onRetry({ waitMs }): a request of the upload session is tried again (CL-080).
+    async uploadStream({ folderId = 'root', name, mimeType, stream, size, signal, conflictBehavior = 'rename', stallTimeoutMs = DEFAULT_STALL_TIMEOUT_MS, onRetry }) {
         this._ensureConfigured();
         if (!CONFLICT_BEHAVIORS.has(conflictBehavior)) {
             throw new Error(`OneDrive uploadStream: unknown conflictBehavior "${conflictBehavior}"`);
@@ -481,7 +445,7 @@ class OneDriveProvider extends CloudProvider {
             throw new Error('OneDrive uploadStream requires the size in bytes');
         }
         const accessToken = await this._getAccessToken();
-        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs };
+        const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs, onRetry };
 
         const safeName = (name || 'upload.bin').toString();
         const itemPath = folderId === 'root'
@@ -509,20 +473,15 @@ class OneDriveProvider extends CloudProvider {
         }
 
         // Large upload session
-        const sessionResp = await sendBuffer(fetchFn, `${itemPath}/createUploadSession`, {
-            method: 'POST',
+        const session = await this._createUploadSession(`${itemPath}/createUploadSession`, {
             headers: {
                 Authorization: `Bearer ${accessToken}`,
                 'Content-Type': 'application/json'
             },
             body: JSON.stringify({
                 item: { '@microsoft.graph.conflictBehavior': conflictBehavior, name: safeName }
-            }),
-            ...net
-        });
-        if (!sessionResp.ok) throw await graphUploadError('createUploadSession', sessionResp);
-
-        const session = await sessionResp.json();
+            })
+        }, net);
         const uploadUrl = session && session.uploadUrl;
         if (!uploadUrl) throw new Error('Graph upload session missing uploadUrl');
 
@@ -572,10 +531,14 @@ class OneDriveProvider extends CloudProvider {
         const isLast = end === size;
         let lastError = null;
         let maybeDelivered = false; // an attempt failed in a way that may have reached the server
+        let tries = 0;
+        let firstFailAt = 0;
 
-        for (let attempt = 1; attempt <= FRAGMENT_ATTEMPTS; attempt++) {
+        for (let attempt = 1; attempt <= this.uploadAttempts; attempt++) {
             if (attempt > 1) {
-                await abortableSleep(this._retryDelay(attempt - 1, lastError), signal);
+                if (!firstFailAt) firstFailAt = Date.now();
+                else if (Date.now() - firstFailAt > this.uploadRetryBudgetMs) break;
+                await this._pauseBeforeRetry(attempt, lastError, net);
 
                 // The failed attempt may still have reached the server (only the answer was
                 // lost). Ask which byte it expects next instead of guessing.
@@ -599,6 +562,7 @@ class OneDriveProvider extends CloudProvider {
             }
 
             let resp;
+            tries = attempt;
             try {
                 resp = await sendBuffer(fetchFn, uploadUrl, {
                     method: 'PUT',
@@ -639,15 +603,41 @@ class OneDriveProvider extends CloudProvider {
             err.retryAfterMs = parseRetryAfter(resp.headers.get('retry-after'));
             lastError = err;
         }
-        const netCode = lastError && lastError.cause && lastError.cause.code;
-        const gaveUp = new Error(`Graph upload chunk failed after ${FRAGMENT_ATTEMPTS} attempts (bytes ${start}-${end - 1}): ${lastError && lastError.message}${netCode ? ` (${netCode})` : ''}`);
-        gaveUp.cause = lastError;
-        if (lastError && lastError.status) gaveUp.status = lastError.status;
-        throw gaveUp;
+        throw gaveUpAfter(`Graph upload of bytes ${start}-${end - 1}`, tries, lastError);
 
         function outcomeUnknown() {
             return uploadError('UPLOAD_OUTCOME_UNKNOWN', 'the last part was sent but the answer was lost, so it is not known whether OneDrive saved the file. Check the folder before uploading again.');
         }
+    }
+
+    // A session the server did not make, or whose answer did not come, is asked for again, as
+    // often as a range is tried: a session makes no file, and an unused one expires (CL-080).
+    // -> the session JSON ({ uploadUrl, ... })
+    async _createUploadSession(url, { headers, body }, net) {
+        const { signal } = net;
+        let lastError = null;
+        let firstFailAt = 0;
+        for (let attempt = 1; attempt <= this.uploadAttempts; attempt++) {
+            if (attempt > 1) {
+                if (!firstFailAt) firstFailAt = Date.now();
+                else if (Date.now() - firstFailAt > this.uploadRetryBudgetMs) break;
+                await this._pauseBeforeRetry(attempt, lastError, net);
+            }
+            let resp;
+            try {
+                resp = await sendBuffer(fetchFn, url, { method: 'POST', headers, body, ...net });
+            } catch (e) {
+                if (signal && signal.aborted) throw e;
+                lastError = e;
+                continue;
+            }
+            if (resp.ok) return resp.json();
+            const err = await graphUploadError('createUploadSession', resp);
+            if (!RETRYABLE_STATUS.has(resp.status)) throw err;
+            err.retryAfterMs = parseRetryAfter(resp.headers.get('retry-after'));
+            lastError = err;
+        }
+        throw gaveUpAfter('Graph createUploadSession', this.uploadAttempts, lastError);
     }
 
     // Graph docs: GET on the upload URL lists the ranges still missing, e.g. ["12345-"].
@@ -664,6 +654,14 @@ class OneDriveProvider extends CloudProvider {
         const first = /^(\d+)-/.exec(String(ranges[0]));
         if (!first) throw new Error(`Graph upload status has an unreadable range: ${ranges[0]}`);
         return Number(first[1]);
+    }
+
+    // The pause before try `attempt` of an upload request; the page is told (onRetry).
+    async _pauseBeforeRetry(attempt, lastError, net) {
+        const waitMs = this._retryDelay(attempt - 1, lastError);
+        if (typeof net.onRetry === 'function') net.onRetry({ waitMs });
+        await abortableSleep(waitMs, net.signal);
+        if (waitMs > 0 && typeof net.onRetry === 'function') net.onRetry({ waitMs: 0 });
     }
 
     _retryDelay(retryNo, err) {

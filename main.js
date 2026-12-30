@@ -124,8 +124,16 @@ async function uploadLocalStream(disk, { filePath, stat, folderId, name, mimeTyp
     const body = watchdog.attach(chainStreams(source, unchangedSince(filePath, stat), prog, (err) => {
         if (err && err.code !== 'ERR_STREAM_PREMATURE_CLOSE') watchdog.abort(err);
     }));
+    // A request the cloud did not take is tried again (CL-080): the page says when.
+    const onRetry = ({ waitMs }) => sendProgress({
+        jobId,
+        label: waitMs > 0 ? `I18N:transfer.retrying/${Math.ceil(waitMs / 1000)}/${name}` : `I18N:transfer.retryingNow/${name}`,
+        transferred: prog.transferred(),
+        total: size,
+        done: false
+    });
     try {
-        return await vfs.uploadStream(disk, { folderId, name, mimeType, size, stream: body, signal: watchdog.signal });
+        return await vfs.uploadStream(disk, { folderId, name, mimeType, size, stream: body, signal: watchdog.signal, onRetry });
     } catch (e) {
         throw watchdog.reason || e;
     } finally {
@@ -247,7 +255,7 @@ function createProgressStream({ jobId, label, totalBytes }) {
     let transferred = 0;
     const startedAt = Date.now();
 
-    return new Transform({
+    const stream = new Transform({
         transform(chunk, _enc, cb) {
             const j = jobs.get(jobId);
             if (j && j.canceled) {
@@ -271,6 +279,8 @@ function createProgressStream({ jobId, label, totalBytes }) {
             cb(null, chunk);
         }
     });
+    stream.transferred = () => transferred; // bytes passed so far, for a notice of a retry
+    return stream;
 }
 
 // The OAuth callback server listens only while a sign-in is pending (CL-010): start-auth

@@ -10,7 +10,8 @@
 // something (makes: true) whose whole body is out: the server may have made it already and only
 // the answer tells, so it is awaited for up to CANCEL_GRACE_MS more. If it comes, the request
 // returns as usual: what was made is known, and the caller decides what to do with it.
-// body: a Buffer, a string or null (no body). -> a Response whose body is already read, so
+// body: a Buffer, a string or null (no body). redirect: as for fetch; 'manual' for Drive, whose
+// 308 means "send the rest" and is no redirect. -> a Response whose body is already read, so
 // resp.json() and resp.text() work as usual.
 
 const SLICE_BYTES = 256 * 1024;
@@ -32,7 +33,7 @@ function uploadSizeMismatch(got, expected) {
     return err;
 }
 
-async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = null, makes = false, signal, stallTimeoutMs, answerTimeoutMs }) {
+async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = null, makes = false, redirect, signal, stallTimeoutMs, answerTimeoutMs }) {
     if (signal && signal.aborted) throw signal.reason;
     const bytes = body === null || body === undefined ? null : (Buffer.isBuffer(body) ? body : Buffer.from(String(body)));
     const controller = new AbortController();
@@ -62,6 +63,7 @@ async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = n
 
     try {
         const init = { method, headers: { ...headers }, signal: controller.signal };
+        if (redirect) init.redirect = redirect;
         if (bytes) {
             init.headers['Content-Length'] = String(bytes.length);
             init.body = bytes.length === 0 ? bytes : new ReadableStream({
@@ -95,4 +97,63 @@ async function sendBuffer(fetchFn, url, { method = 'PUT', headers = {}, body = n
     }
 }
 
-module.exports = { sendBuffer, transferStalled, uploadSizeMismatch, SLICE_BYTES, CANCEL_GRACE_MS };
+// Retry-After is either seconds or an HTTP date. Returns ms, or NaN if absent or invalid.
+function parseRetryAfter(value) {
+    if (value === null || value === undefined || value === '') return NaN;
+    const s = String(value).trim();
+    if (/^\d+$/.test(s)) return Number(s) * 1000;
+    const at = Date.parse(s);
+    return Number.isFinite(at) ? Math.max(0, at - Date.now()) : NaN;
+}
+
+// Waits ms, or until the signal aborts: then rejects with its reason.
+function abortableSleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+        const abortReason = () => signal.reason || Object.assign(new Error('aborted'), { name: 'AbortError' });
+        if (signal && signal.aborted) return reject(abortReason());
+        const onAbort = () => { clearTimeout(timer); reject(abortReason()); };
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+// Removes exactly n bytes from the front of a queue of buffers (n <= queued bytes).
+function takeBytes(queue, n) {
+    const parts = [];
+    let need = n;
+    while (need > 0) {
+        const head = queue[0];
+        if (head.length <= need) {
+            parts.push(head);
+            queue.shift();
+            need -= head.length;
+        } else {
+            parts.push(head.subarray(0, need));
+            queue[0] = head.subarray(need);
+            need = 0;
+        }
+    }
+    return parts.length === 1 ? parts[0] : Buffer.concat(parts, n);
+}
+
+// The error once a provider stops trying a request of an upload (CL-080). It keeps the code
+// of the last failure first in the message (TRANSFER_STALLED: ...), so the page words it, and
+// is marked exhausted: the tries are spent, a new try of the same thing on the same disk at
+// once would only repeat them.
+function gaveUpAfter(what, tries, lastError) {
+    const netCode = lastError && lastError.cause && lastError.cause.code;
+    const after = `${what}, gave up after ${tries} attempt${tries === 1 ? '' : 's'}`;
+    const err = new Error(lastError && lastError.code
+        ? `${lastError.message} (${after})`
+        : `${after}: ${lastError ? lastError.message : 'no answer'}${netCode ? ` (${netCode})` : ''}`);
+    err.cause = lastError;
+    err.exhausted = true;
+    if (lastError && lastError.code) err.code = lastError.code;
+    if (lastError && lastError.status) err.status = lastError.status;
+    return err;
+}
+
+module.exports = { sendBuffer, transferStalled, uploadSizeMismatch, parseRetryAfter, abortableSleep, takeBytes, gaveUpAfter, SLICE_BYTES, CANCEL_GRACE_MS };
