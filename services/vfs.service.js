@@ -1065,7 +1065,9 @@ class VirtualFS {
         return { copies, warnings };
     }
 
-    async reconstructDistributedToFile(manifest, outPath, { onChunk, isCanceled } = {}) {
+    // onChunk(ch): chunk ch is fetched next. onProgress(bytes): bytes of the file in place so far,
+    // as they come; it never goes back, also when a bad replica is fetched again (CL-110).
+    async reconstructDistributedToFile(manifest, outPath, { onChunk, onProgress, isCanceled } = {}) {
         // Guarantees: outPath is only created/replaced after every chunk was verified
         // (exact size + sha256); on any failure or cancel nothing is left behind and an
         // existing file at outPath stays untouched.
@@ -1078,11 +1080,18 @@ class VirtualFS {
 
         const fh = await fs.promises.open(tmpPath, 'wx');
         let fhClosed = false;
+        const tell = progressTeller(onProgress);
         try {
+            let finished = 0; // bytes of the chunks in place
             for (const ch of chunks) {
                 if (shouldCancel()) throw new Error('CANCELED');
                 if (onChunk) onChunk(ch);
-                await this._fetchChunk(ch, shouldCancel, (buf, at) => writeAt(fh, buf, ch.start + at));
+                await this._fetchChunk(ch, shouldCancel, async (buf, at) => {
+                    await writeAt(fh, buf, ch.start + at);
+                    tell(finished + at + buf.length);
+                });
+                finished += ch.size;
+                tell(finished);
             }
 
             const st = await fh.stat();
@@ -1106,15 +1115,24 @@ class VirtualFS {
     // The bytes of a distributed file in order, one verified chunk at a time, for a consumer that
     // takes a stream, such as a ZIP entry (CL-083). A chunk is held in memory until its size and
     // hash are checked, so no bad byte is ever given out; a part is at most MAX_PART_BYTES.
-    async *distributedChunks(manifest, { isCanceled } = {}) {
+    // onProgress(bytes): bytes of the file downloaded so far, as they come (CL-110), as in
+    // reconstructDistributedToFile.
+    async *distributedChunks(manifest, { isCanceled, onProgress } = {}) {
         const chunks = validateManifestLayout(manifest);
         const big = chunks.find(ch => ch.size > MAX_PART_BYTES);
         if (big) throw new Error(`MANIFEST_INVALID: chunk ${big.idx} is larger than ${MAX_PART_BYTES} bytes`);
         const shouldCancel = typeof isCanceled === 'function' ? isCanceled : () => false;
+        const tell = progressTeller(onProgress);
+        let finished = 0;
         for (const ch of chunks) {
             if (shouldCancel()) throw new Error('CANCELED');
             const out = Buffer.allocUnsafe(ch.size);
-            await this._fetchChunk(ch, shouldCancel, (buf, at) => { buf.copy(out, at); });
+            await this._fetchChunk(ch, shouldCancel, (buf, at) => {
+                buf.copy(out, at);
+                tell(finished + at + buf.length);
+            });
+            finished += ch.size;
+            tell(finished);
             yield out;
         }
     }
@@ -1534,6 +1552,17 @@ async function streamToBuffer(stream, expectedBytes) {
 
 function errMessage(e) {
     return e && e.message ? e.message : String(e);
+}
+
+// onProgress(bytes) of a restore, told only when the count grows: a replica that fails midway is
+// fetched again from its start, and the bar waits until it is past where the bad one got.
+function progressTeller(onProgress) {
+    let told = 0;
+    return (bytes) => {
+        if (typeof onProgress !== 'function' || bytes <= told) return;
+        told = bytes;
+        onProgress(bytes);
+    };
 }
 
 // Writes all of buf at `position` of an open file. A failure is the local disk's (e.g. ENOSPC),

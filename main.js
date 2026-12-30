@@ -695,19 +695,19 @@ ipc.handle('download-distributed-saveas', { disk: f.diskId, manifestFileId: f.it
         const total = typeof manifest.size === 'number' ? manifest.size : undefined;
         sendProgress({ jobId, label: `I18N:transfer.reconstructing/${defaultName}`, transferred: 0, total, done: false });
 
+        // The bar follows the bytes as they come, the label names the part (CL-110).
         let transferred = 0;
+        let label = `I18N:transfer.reconstructing/${defaultName}`;
+        const tell = () => sendProgress({ jobId, label, transferred, total, done: false });
         await vfs.reconstructDistributedToFile(manifest, outPath, {
             isCanceled: () => { const j = jobs.get(jobId); return !!(j && j.canceled); },
             onChunk: (ch) => {
-                const inc = typeof ch.size === 'number' ? ch.size : 0;
-                transferred += inc;
-                sendProgress({
-                    jobId,
-                    label: `I18N:transfer.reconstructingChunk/${defaultName}/${ch.idx + 1}`,
-                    transferred,
-                    total,
-                    done: false
-                });
+                label = `I18N:transfer.reconstructingChunk/${defaultName}/${ch.idx + 1}`;
+                tell();
+            },
+            onProgress: (bytes) => {
+                transferred = bytes;
+                tell();
             }
         });
 
@@ -862,8 +862,9 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
                 // The file itself, rebuilt from its parts as archiver reads it, not its manifest
                 // (CL-083). Each part's download stops on cancel or once the ZIP has failed.
                 const manifest = await vfs.loadManifestByFileId(disk, f.id, { isCanceled: () => isJobCanceled(jobId) || !!zipError });
-                const parts = Readable.from(vfs.distributedChunks(manifest, { isCanceled: () => isJobCanceled(jobId) || !!zipError }));
                 const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${display}`, totalBytes: manifest.size });
+                // the bar follows the download, not a whole part handed over at once (CL-110)
+                const parts = Readable.from(vfs.distributedChunks(manifest, { isCanceled: () => isJobCanceled(jobId) || !!zipError, onProgress: (bytes) => prog.report(bytes) }));
                 const entryDone = once(archive, 'entry');
                 archive.append(chainStreams(parts, prog, failZip), { name: safeZipPath(f.relPath) });
                 await Promise.race([entryDone, done]);
@@ -981,8 +982,8 @@ async function prepareDragFile({ disk, fileId, key, quiet }) {
             progress({ jobId, label, transferred, total, done: false });
             await vfs.reconstructDistributedToFile(manifest, tmpPath, {
                 isCanceled: () => isJobCanceled(jobId),
-                onChunk: (ch) => {
-                    transferred += ch.size;
+                onProgress: (bytes) => { // as the bytes come (CL-110)
+                    transferred = bytes;
                     progress({ jobId, label, transferred, total, done: false });
                 }
             });
@@ -1495,16 +1496,9 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
         let transferred = 0;
         await vfs.reconstructDistributedToFile(manifest, tmpPath, {
             isCanceled: () => { const j = jobs.get(jobId); return !!(j && j.canceled); },
-            onChunk: (ch) => {
-                const inc = typeof ch.size === 'number' ? ch.size : 0;
-                transferred += inc;
-                sendProgress({
-                    jobId,
-                    label: `I18N:transfer.opening/${name}`,
-                    transferred,
-                    total,
-                    done: false
-                });
+            onProgress: (bytes) => { // as the bytes come (CL-110)
+                transferred = bytes;
+                sendProgress({ jobId, label: `I18N:transfer.opening/${name}`, transferred, total, done: false });
             }
         });
 
