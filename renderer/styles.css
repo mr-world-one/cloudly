@@ -65,6 +65,35 @@ body {
 .brand-title { font-weight: 800; font-size: 15px; letter-spacing: 0.2px; }
 .brand-subtitle { font-size: 12px; color: var(--muted); }
 
+/* CL-114: the start-up intro (renderer/intro.js), a white sheet over the whole window. Should
+   the script never run, the sheet goes by itself after 6 s; with animation effects off in the
+   system there is none. */
+.intro {
+  position: fixed;
+  inset: 0;
+  z-index: 30000; /* above every overlay and menu of the page */
+  background: #fff;
+  animation: intro-fallback 0.3s ease-out 6s forwards;
+}
+.intro svg {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.intro-leaving { /* skipped with a click or a key */
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease-out;
+}
+@keyframes intro-fallback {
+  to { opacity: 0; visibility: hidden; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .intro { display: none; }
+}
+
 /* CL-116: the vector logo (an inline SVG in index.html), lined up with the subtitle below it */
 .brand-logo {
   width: 84px;

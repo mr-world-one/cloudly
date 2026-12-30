@@ -12,10 +12,14 @@
 </head>
 <body>
 
+    <!-- CL-114: the start-up intro over the window; renderer/intro.js plays it and removes it -->
+    <div id="intro" class="intro" aria-hidden="true"></div>
+
     <header class="app-header">
         <div class="brand">
             <!-- CL-116: the logo as lines with round caps, traced from assets/cloudly_logo.png: the cloud
-                 outline (its base and its arcs) and the letters. Sharp at any size, no background. -->
+                 outline (its base and its arcs) and the letters. Sharp at any size, no background.
+                 The intro (renderer/intro.js) draws a copy of it and looks for these classes. -->
             <svg class="brand-logo" viewBox="142 465 532 306" role="img" aria-label="Cloudly">
                 <defs>
                     <linearGradient id="logo-arcs-ink" gradientUnits="userSpaceOnUse" x1="150" y1="760" x2="670" y2="480">
@@ -145,6 +149,7 @@
         <div id="js-alive" hidden> </div>
     </footer>
 
+    <script src="intro.js" charset="UTF-8"></script>
     <script src="i18n.js" charset="UTF-8"></script>
     <script src="app.js" charset="UTF-8"></script>
 </body>
