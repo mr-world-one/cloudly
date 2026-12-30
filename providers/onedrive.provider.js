@@ -175,7 +175,8 @@ class OneDriveProvider extends CloudProvider {
     async _getAccessToken() {
         const token = this._token();
         if (!token) {
-            const err = new Error('OneDrive is not connected. Click Connect first.');
+            // The code leads the message: only the message reaches the page (CL-070).
+            const err = new Error('NOT_CONNECTED: OneDrive is not connected. Click Connect first.');
             err.code = 'NOT_CONNECTED';
             throw err;
         }
@@ -247,7 +248,7 @@ class OneDriveProvider extends CloudProvider {
             if (code === 'invalid_grant') {
                 this._authEpoch++;
                 this.tokenStore.dropLost(this.id, this.accountKey); // the page hears of it (CL-117)
-                const err = new Error('Session expired. Please reconnect OneDrive.');
+                const err = new Error('NOT_CONNECTED: SIGN_IN_EXPIRED: the sign-in of OneDrive no longer works. Connect it again.');
                 err.code = 'NOT_CONNECTED';
                 throw err;
             }

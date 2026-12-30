@@ -712,6 +712,16 @@ button.danger:hover { background: rgba(220,38,38,0.06); }
   color: var(--orange-700);
 }
 
+/* a disk without a working sign-in, in place of its list (CL-070) */
+.not-connected {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 4px 0;
+}
+.not-connected-text { color: var(--muted); }
+
 /* Drive quota (sidebar) */
 .disk-quota {
   display: flex;

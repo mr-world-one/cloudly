@@ -145,7 +145,7 @@ document.addEventListener('DOMContentLoaded', () => {
         // vfs names the disks that did not answer; the user sees the names given to them (CL-074)
         const noRoom = /DISTRIBUTED_NO_ROOM:.*?(?:; not available: (.+))?$/.exec(msg);
         if (noRoom) return t('notEnoughSpaceAnywhere') + unavailableNote(noRoom[1] ? noRoom[1].split(', ') : []);
-        if (msg.includes('NOT_CONNECTED')) return t('providerNotConnected');
+        if (msg.includes('NOT_CONNECTED')) return t(msg.includes('SIGN_IN_EXPIRED') ? 'signInLost' : 'providerNotConnected');
         // a disk cannot be removed while a transfer runs; a removed one is gone (CL-064)
         if (msg.includes('DISK_BUSY')) return t('diskBusy');
         if (msg.includes('DISK_NOT_FOUND')) return t('diskNotFound');
@@ -403,7 +403,9 @@ document.addEventListener('DOMContentLoaded', () => {
         focusedId: null,
         history: [],
         historyIndex: -1,
-        diskNames: {} // disk id -> the name shown in the tree
+        diskNames: {}, // disk id -> the name shown in the tree
+        diskStats: {}, // disk id -> its last status ({ connected, signInLost })
+        notConnected: null // the disk shown without a working sign-in, in place of its list (CL-070)
     };
 
     function resetSelection() {
@@ -907,6 +909,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function applySearchAndSort() {
+        if (state.notConnected) {
+            renderNotConnected();
+            return;
+        }
         const q = (state.search || '').trim().toLowerCase();
         const base = !q ? state.items : state.items.filter(it => (it.name || '').toLowerCase().includes(q));
         state.filteredItems = applySort(base);
@@ -1042,6 +1048,43 @@ document.addEventListener('DOMContentLoaded', () => {
         }
 
         updateSortIndicators();
+    }
+
+    // A disk without a working sign-in, in place of its list: what is wrong and its Connect
+    // button, instead of an alert on every open and refresh (CL-070, CL-117).
+    function renderNotConnected() {
+        if (!itemsTbody) return;
+        const diskId = state.notConnected;
+        itemsTbody.innerHTML = '';
+        if (itemsPath) itemsPath.textContent = currentPathLabel();
+        const stat = state.diskStats[diskId];
+        const text = makeEl('span', 'not-connected-text');
+        text.textContent = t(stat && stat.signInLost ? 'diskSignInLost' : 'diskNotConnected', state.diskNames[diskId] || diskId);
+        const btn = makeEl('button', 'small primary');
+        btn.type = 'button';
+        btn.textContent = t('connect');
+        btn.addEventListener('click', () => connectDisk(diskId));
+        const box = makeEl('div', 'not-connected');
+        box.append(text, btn);
+        const td = document.createElement('td');
+        td.colSpan = 4;
+        td.appendChild(box);
+        const tr = document.createElement('tr');
+        tr.appendChild(td);
+        itemsTbody.appendChild(tr);
+    }
+
+    // Opens the sign-in of a disk in the browser; auth-updated redraws the page once it is done.
+    async function connectDisk(diskId) {
+        try {
+            setStatus(t('openingBrowser'));
+            await window.api.startAuth(diskId);
+            setStatus(t('ready'));
+        } catch (err) {
+            console.error(err);
+            setStatus(t('error'));
+            iAlert(friendlyError(err));
+        }
     }
 
     function renderTable(items) {
@@ -1227,6 +1270,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
         loadFolderCounter++;
         const currentCounter = loadFolderCounter;
+        state.notConnected = null;
 
         if (!state.diskId) {
             state.items = [];
@@ -1324,11 +1368,24 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         } catch (e) {
             if (loadFolderCounter !== currentCounter) return; // the view shows another folder now
+            state.items = [];
+            state.filteredItems = [];
+            // a disk that is not connected, or whose sign-in the cloud dropped: no alert, the
+            // list says so and offers to connect it (CL-070)
+            if (String((e && e.message) || e).includes('NOT_CONNECTED')) {
+                state.notConnected = state.diskId === ALL_DRIVES_ID ? state.allCtx.activeDiskId : state.diskId;
+            }
+            if (state.notConnected) {
+                resetSelection();
+                renderDetails(null);
+                renderNotConnected();
+                setStatus(t('notConnected'));
+                updateNavButtons();
+                return;
+            }
             console.error(e);
             setStatus(t('error'));
             iAlert(friendlyError(e));
-            state.items = [];
-            state.filteredItems = [];
             renderTable([]);
             updateNavButtons();
         }
@@ -1390,6 +1447,7 @@ document.addEventListener('DOMContentLoaded', () => {
         const aliases = aliasRes && aliasRes.aliases ? aliasRes.aliases : {};
         const stats = await Promise.all(disks.map(d => window.api.providerStatus(d.id).catch(() => ({ connected: false }))));
         if (generation !== drivesGeneration) return;
+        state.diskStats = Object.fromEntries(disks.map((d, i) => [d.id, stats[i] || { connected: false }]));
 
         const displayNameForDisk = (d) => {
             const a = aliases && d && d.id ? aliases[d.id] : null;
@@ -1650,6 +1708,7 @@ document.addEventListener('DOMContentLoaded', () => {
     window.api.onAuthUpdated(async ({ providerId }) => {
         try {
             await loadDrives();
+            if (state.notConnected === providerId) renderNotConnected(); // its sign-in was dropped meanwhile
             const st = await window.api.providerStatus(providerId);
             // A disconnect, or a sign-in the cloud dropped (CL-117): the tree shows it now; the
             // button that disconnected reports it, the next open of the disk explains it.

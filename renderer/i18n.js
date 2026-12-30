@@ -138,8 +138,10 @@
             findDuplicatesAcrossDrives: 'Find duplicate files across drives',
 
             // Errors
-            providerNotConnected: 'Provider is not connected',
+            providerNotConnected: 'This drive is not connected. Connect it first.',
             signInLost: 'The sign-in of this drive no longer works: it expired or was revoked. Connect the drive again.',
+            diskNotConnected: 'The drive "{0}" is not connected.',
+            diskSignInLost: 'The sign-in of the drive "{0}" no longer works: it expired or was revoked. Connect the drive again.',
             connectionLost: 'The connection to the cloud was lost: no data moved for too long. Check the internet connection and try again.',
             fileChangedDuringUpload: 'The file changed while it was being uploaded, so it was not saved. Upload it again once it is no longer changing.',
             cannotReplaceFile: 'Could not replace "{0}": it is open in another program or read-only. It was left as it was. Close it and try again, or save under another name.',
@@ -320,8 +322,10 @@
             findDuplicatesAcrossDrives: 'Знайти дублікати файлів серед дисків',
 
             // Errors
-            providerNotConnected: 'Провайдер не підключено',
+            providerNotConnected: 'Цей диск не підключено. Спершу підключіть його.',
             signInLost: 'Вхід у цей диск більше не діє: строк минув або доступ відкликано. Підключіть диск знову.',
+            diskNotConnected: 'Диск «{0}» не підключено.',
+            diskSignInLost: 'Вхід у диск «{0}» більше не діє: строк минув або доступ відкликано. Підключіть диск знову.',
             connectionLost: 'Зв’язок із хмарою втрачено: дані надто довго не передавалися. Перевірте інтернет і спробуйте ще раз.',
             fileChangedDuringUpload: 'Файл змінився під час завантаження, тому його не збережено. Завантажте його ще раз, коли він більше не змінюватиметься.',
             cannotReplaceFile: 'Не вдалося замінити «{0}»: файл відкритий в іншій програмі або доступний лише для читання. Його залишено без змін. Закрийте його й спробуйте ще раз або збережіть під іншою назвою.',

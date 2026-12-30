@@ -254,7 +254,8 @@ class GoogleProvider extends CloudProvider {
     _ensureConnected() {
         const token = this.tokenStore.read(this.id, this.accountKey);
         if (!token) {
-            const err = new Error('Google Drive is not connected. Click Connect first.');
+            // The code leads the message: only the message reaches the page (CL-070).
+            const err = new Error('NOT_CONNECTED: Google Drive is not connected. Click Connect first.');
             err.code = 'NOT_CONNECTED';
             throw err;
         }
@@ -287,7 +288,7 @@ class GoogleProvider extends CloudProvider {
             console.warn('[GoogleProvider] Token expired or revoked, clearing stored token');
             this._api = null;
             this.tokenStore.dropLost(this.id, this.accountKey);
-            const newErr = new Error('Session expired. Please reconnect Google Drive.');
+            const newErr = new Error('NOT_CONNECTED: SIGN_IN_EXPIRED: the sign-in of Google Drive no longer works. Connect it again.');
             newErr.code = 'NOT_CONNECTED';
             throw newErr;
         }
