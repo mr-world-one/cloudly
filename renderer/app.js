@@ -36,6 +36,11 @@ document.addEventListener('DOMContentLoaded', () => {
         if (key === 'transfer.retryingNow') return t('retryingNow', parts.slice(1).join('/') || '');
         if (key === 'transfer.preparingDrag') return t('preparingDragOf', parts.slice(1).join('/') || '');
         if (key === 'transfer.readyToDrag') return t('readyToDragOf', parts.slice(1).join('/') || '');
+        if (key === 'transfer.uploadingPart') return t('uploadingPart', parts[1] || '', parts[2] || '', parts.slice(3).join('/') || '');
+        if (key === 'transfer.opening') return t('opening') + ' ' + (parts.slice(1).join('/') || '');
+        if (key === 'transfer.opened') return t('opened') + ' ' + (parts.slice(1).join('/') || '');
+        if (key === 'transfer.scanningDuplicates') return t('scanningDuplicates');
+        if (key === 'transfer.scanDone') return t('scanDone');
         if (key === 'transfer.canceled') return t('canceled');
         if (key === 'transfer.error') return t('error');
 
@@ -146,6 +151,14 @@ document.addEventListener('DOMContentLoaded', () => {
         if (msg.includes('DISK_NOT_FOUND')) return t('diskNotFound');
         // a dead connection (CL-060); a missing part names its own cause
         if (msg.includes('TRANSFER_STALLED') && !msg.includes('CHUNK_MISSING')) return t('connectionLost');
+        // the account behind the disk changed during a transfer; the last part went but its answer did not
+        if (msg.includes('AUTH_CHANGED')) return t('authChanged');
+        if (msg.includes('UPLOAD_OUTCOME_UNKNOWN')) return t('uploadOutcomeUnknown');
+        // a request the provider tried again and again (CL-080), not for a dead connection (above)
+        const gaveUp = /gave up after (\d+) attempts?/.exec(msg);
+        if (gaveUp && !msg.includes('CHUNK_MISSING')) return t('cloudGaveUp', gaveUp[1]);
+        // a Google form, shortcut or site has no file to download (CL-104)
+        if (msg.includes('EXPORT_NOT_SUPPORTED')) return t('exportNotSupported');
         // the local file changed while it was being uploaded (CL-082)
         if (msg.includes('UPLOAD_SIZE_MISMATCH') || msg.includes('UPLOAD_FILE_CHANGED')) return t('fileChangedDuringUpload');
         // a name Cloudly gives the parts and manifests of distributed files (CL-058, CL-078)

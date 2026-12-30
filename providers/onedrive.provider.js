@@ -625,12 +625,14 @@ class OneDriveProvider extends CloudProvider {
         const { signal } = net;
         let lastError = null;
         let firstFailAt = 0;
+        let tries = 0;
         for (let attempt = 1; attempt <= this.uploadAttempts; attempt++) {
             if (attempt > 1) {
                 if (!firstFailAt) firstFailAt = Date.now();
                 else if (Date.now() - firstFailAt > this.uploadRetryBudgetMs) break;
                 await this._pauseBeforeRetry(attempt, lastError, net);
             }
+            tries = attempt;
             let resp;
             try {
                 resp = await sendBuffer(fetchFn, url, { method: 'POST', headers, body, ...net });
@@ -645,7 +647,7 @@ class OneDriveProvider extends CloudProvider {
             err.retryAfterMs = parseRetryAfter(resp.headers.get('retry-after'));
             lastError = err;
         }
-        throw gaveUpAfter('Graph createUploadSession', this.uploadAttempts, lastError);
+        throw gaveUpAfter('Graph createUploadSession', tries, lastError);
     }
 
     // Graph docs: GET on the upload URL lists the ranges still missing, e.g. ["12345-"].

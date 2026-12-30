@@ -402,7 +402,7 @@ class GoogleProvider extends CloudProvider {
                     const msg = e && e.message ? String(e.message) : '';
                     const isBadRequest = msg.includes('The requested conversion is not supported') || (e && e.code === 400);
                     if (isBadRequest) {
-                        const err = new Error('This Google file type cannot be exported for download/drag.');
+                        const err = new Error('EXPORT_NOT_SUPPORTED: this Google file type cannot be exported for download or drag');
                         err.code = 'EXPORT_NOT_SUPPORTED';
                         throw err;
                     }
@@ -469,7 +469,7 @@ class GoogleProvider extends CloudProvider {
                     const msg = e && e.message ? String(e.message) : '';
                     const isBadRequest = msg.includes('The requested conversion is not supported') || (e && e.code === 400);
                     if (isBadRequest) {
-                        const err = new Error('This Google file type cannot be exported for download/drag.');
+                        const err = new Error('EXPORT_NOT_SUPPORTED: this Google file type cannot be exported for download or drag');
                         err.code = 'EXPORT_NOT_SUPPORTED';
                         throw err;
                     }

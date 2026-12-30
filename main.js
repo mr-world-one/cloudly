@@ -952,7 +952,7 @@ async function prepareDragFile({ disk, fileId, key, quiet }) {
         // Friendly error for Google export limitations
         if ((e && e.code === 'EXPORT_NOT_SUPPORTED') || msg.includes('conversion is not supported')) {
             discardTemp(tmpPath);
-            progress({ jobId, label: 'I18N:transfer.error', error: 'This file type cannot be exported for drag/download.', done: true });
+            progress({ jobId, label: 'I18N:transfer.error', error: 'EXPORT_NOT_SUPPORTED', done: true });
             finishJob(jobId);
             return { ok: false, error: 'EXPORT_NOT_SUPPORTED', jobId };
         }
@@ -1314,7 +1314,7 @@ ipc.handle('upload-file-dialog', {
 
                         sendProgress({
                             jobId,
-                            label: `${label} (chunk ${chunkIdx + 1}/${totalChunks})`,
+                            label: `I18N:transfer.uploadingPart/${chunkIdx + 1}/${totalChunks}/${name}`,
                             transferred: uploadedBytesLogical,
                             total: size,
                             done: false
@@ -1390,7 +1390,7 @@ ipc.handle('download-file', { disk: f.diskId, fileId: f.itemId }, async (_, { di
 
         tmpPath = uniqueTempPath(streamRes.name);
 
-        const label = `Downloading ${streamRes.name}`;
+        const label = `I18N:transfer.opening/${streamRes.name}`;
         sendProgress({ jobId, label, transferred: 0, total: streamRes.size, done: false });
 
         const out = fs.createWriteStream(tmpPath);
@@ -1399,7 +1399,7 @@ ipc.handle('download-file', { disk: f.diskId, fileId: f.itemId }, async (_, { di
         await pipeline(streamRes.stream, dl.watchdog.activityTap(), prog, out);
         closeDownload(dl);
 
-        sendProgress({ jobId, label: `Opened ${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
+        sendProgress({ jobId, label: `I18N:transfer.opened/${streamRes.name}`, transferred: streamRes.size, total: streamRes.size, done: true });
         finishJob(jobId);
 
         markFromInternet(tmpPath);
@@ -1410,13 +1410,13 @@ ipc.handle('download-file', { disk: f.diskId, fileId: f.itemId }, async (_, { di
         const e = (dl && dl.watchdog.reason) || err;
         if (String(e.message || e).includes('CANCELED')) {
             discardTemp(tmpPath);
-            sendProgress({ jobId, label: 'Canceled', done: true });
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
         discardTemp(tmpPath);
-        sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
     } finally {
@@ -1442,7 +1442,7 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
         tmpPath = uniqueTempPath(name);
 
         const total = typeof manifest.size === 'number' ? manifest.size : undefined;
-        sendProgress({ jobId, label: `Opening ${name}`, transferred: 0, total, done: false });
+        sendProgress({ jobId, label: `I18N:transfer.opening/${name}`, transferred: 0, total, done: false });
 
         let transferred = 0;
         await vfs.reconstructDistributedToFile(manifest, tmpPath, {
@@ -1452,7 +1452,7 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
                 transferred += inc;
                 sendProgress({
                     jobId,
-                    label: `Opening ${name} (chunk ${ch.idx + 1})`,
+                    label: `I18N:transfer.opening/${name}`,
                     transferred,
                     total,
                     done: false
@@ -1460,7 +1460,7 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
             }
         });
 
-        sendProgress({ jobId, label: `Opened ${name}`, transferred: total || transferred, total, done: true });
+        sendProgress({ jobId, label: `I18N:transfer.opened/${name}`, transferred: total || transferred, total, done: true });
         finishJob(jobId);
 
         markFromInternet(tmpPath);
@@ -1470,13 +1470,13 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
     } catch (e) {
         if (String(e.message || e).includes('CANCELED')) {
             discardTemp(tmpPath);
-            sendProgress({ jobId, label: 'Canceled', done: true });
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
         discardTemp(tmpPath);
-        sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
     }
@@ -1487,7 +1487,7 @@ ipc.handle('find-duplicates', { options: f.optional(f.object({ mode: f.optional(
     const jobId = newJob();
 
     try {
-        sendProgress({ jobId, label: 'Scanning duplicates', done: false });
+        sendProgress({ jobId, label: 'I18N:transfer.scanningDuplicates', done: false });
 
         const res = await vfs.findDuplicatesAllDisks(options || {}, {
             jobId,
@@ -1501,17 +1501,17 @@ ipc.handle('find-duplicates', { options: f.optional(f.object({ mode: f.optional(
             }
         });
 
-        sendProgress({ jobId, label: 'Done', done: true });
+        sendProgress({ jobId, label: 'I18N:transfer.scanDone', done: true });
         finishJob(jobId);
         return { ...res, jobId };
     } catch (e) {
         if (String(e.message || e).includes('CANCELED')) {
-            sendProgress({ jobId, label: 'Canceled', done: true });
+            sendProgress({ jobId, label: 'I18N:transfer.canceled', done: true });
             finishJob(jobId);
             return { ok: false, canceled: true, jobId };
         }
 
-        sendProgress({ jobId, label: 'Error', error: String(e.message || e), done: true });
+        sendProgress({ jobId, label: 'I18N:transfer.error', error: String(e.message || e), done: true });
         finishJob(jobId);
         throw e;
     }
