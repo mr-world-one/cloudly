@@ -957,18 +957,17 @@ class VirtualFS {
     // displayName: the name the user sees, from the manifest's file name. `filename` inside is
     // the name at upload; a rename does not touch the contents (CL-058).
     // A file bigger than MANIFEST_MAX_BYTES is not read: a file named like a manifest is not
-    // necessarily one (CL-078).
-    async loadManifestByFileId(disk, fileId) {
+    // necessarily one (CL-078). isCanceled: Cancel of the job that reads it.
+    async loadManifestByFileId(disk, fileId, { isCanceled } = {}) {
         const notOne = (why) => Object.assign(new Error(`NOT_A_CLOUDLY_MANIFEST: ${why}`), { code: 'NOT_A_CLOUDLY_MANIFEST' });
         let dl;
         try {
-            dl = await this.download(disk, fileId, { maxBytes: MANIFEST_MAX_BYTES });
+            dl = await this._readSmallFile(disk, fileId, MANIFEST_MAX_BYTES, isCanceled);
         } catch (e) {
             if (e && e.code === 'FILE_TOO_BIG') throw notOne(e.message);
             throw e;
         }
-        const body = Buffer.from(dl.base64, 'base64');
-        if (body.length > MANIFEST_MAX_BYTES) throw notOne(`${body.length} bytes`);
+        const { body } = dl;
         let json;
         try {
             json = JSON.parse(body.toString('utf8'));
@@ -980,6 +979,41 @@ class VirtualFS {
         }
         json.displayName = names.isManifestName(dl.name) ? names.displayNameFromManifestName(dl.name) : json.filename;
         return json;
+    }
+
+    // The whole content of a small file such as a manifest. -> { name, body }. Read as a stream
+    // under a watchdog (CL-105): a connection that gives no data for stallTimeoutMs fails it,
+    // as a part does, instead of holding an open, a save or a delete for ever. A file over
+    // maxBytes is FILE_TOO_BIG: from the size its cloud states, before the content is asked for.
+    async _readSmallFile(disk, fileId, maxBytes, isCanceled) {
+        const tooBig = (what) => Object.assign(new Error(`FILE_TOO_BIG: ${what} bytes, more than ${maxBytes}`), { code: 'FILE_TOO_BIG' });
+        const wd = createTransferWatchdog({ isCanceled, stallTimeoutMs: this.stallTimeoutMs, label: 'reading a manifest' });
+        wd.arm();
+        let stream = null;
+        try {
+            const info = await this.downloadInfo(disk, fileId, { signal: wd.signal });
+            if (info && Number.isFinite(info.size) && info.size > maxBytes) throw tooBig(info.size);
+            wd.touch();
+            const res = await this.downloadStream(disk, fileId, { signal: wd.signal });
+            if (!res || !res.stream) throw new Error('Missing stream');
+            stream = wd.attach(toNodeReadable(res.stream));
+            const chunks = [];
+            let total = 0;
+            for await (const chunk of stream) {
+                wd.touch();
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                total += buf.length;
+                if (total > maxBytes) throw tooBig(`over ${total}`);
+                chunks.push(buf);
+            }
+            if (wd.reason) throw wd.reason;
+            return { name: res.name, body: Buffer.concat(chunks, total) };
+        } catch (e) {
+            throw wd.reason || e;
+        } finally {
+            if (stream && !stream.destroyed) stream.destroy();
+            wd.dispose();
+        }
     }
 
     // The other copies of a distributed file's manifest, in the root of every disk and in the

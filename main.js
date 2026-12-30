@@ -607,7 +607,7 @@ ipc.handle('download-distributed-saveas', { disk: f.diskId, manifestFileId: f.it
     let outPath = null;
 
     try {
-        const manifest = await vfs.loadManifestByFileId(disk, manifestFileId);
+        const manifest = await vfs.loadManifestByFileId(disk, manifestFileId, { isCanceled: () => isJobCanceled(jobId) });
         const defaultName = safeFilename(suggestedName || manifest.displayName || 'file');
         const defaultPath = path.join(app.getPath('downloads'), defaultName);
 
@@ -794,7 +794,7 @@ ipc.handle('download-folder-zip-saveas', { disk: f.diskId, folderId: f.itemId, f
             if (f.isDistributed) {
                 // The file itself, rebuilt from its parts as archiver reads it, not its manifest
                 // (CL-083). Each part's download stops on cancel or once the ZIP has failed.
-                const manifest = await vfs.loadManifestByFileId(disk, f.id);
+                const manifest = await vfs.loadManifestByFileId(disk, f.id, { isCanceled: () => isJobCanceled(jobId) || !!zipError });
                 const parts = Readable.from(vfs.distributedChunks(manifest, { isCanceled: () => isJobCanceled(jobId) || !!zipError }));
                 const prog = createProgressStream({ jobId, label: `I18N:transfer.downloading/${display}`, totalBytes: manifest.size });
                 const entryDone = once(archive, 'entry');
@@ -895,7 +895,7 @@ async function prepareDragFile({ disk, fileId, key, quiet }) {
             // manifest (CL-084). Decided here by the name, as list-files does.
             closeDownload(dl);
             dl = null;
-            const manifest = await vfs.loadManifestByFileId(disk, fileId);
+            const manifest = await vfs.loadManifestByFileId(disk, fileId, { isCanceled: () => isJobCanceled(jobId) });
             shownName = manifest.displayName || 'file';
             if (tooBig(manifest.size)) { finishJob(jobId); return { ok: false, tooBig: true }; }
             tmpPath = uniqueTempPath(shownName);
@@ -1437,7 +1437,7 @@ ipc.handle('open-distributed', { disk: f.diskId, manifestFileId: f.itemId }, asy
     let tmpPath = null;
 
     try {
-        const manifest = await vfs.loadManifestByFileId(disk, manifestFileId);
+        const manifest = await vfs.loadManifestByFileId(disk, manifestFileId, { isCanceled: () => isJobCanceled(jobId) });
         const name = safeFilename(manifest.displayName || 'file');
         tmpPath = uniqueTempPath(name);
 
