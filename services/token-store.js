@@ -19,6 +19,9 @@ class TokenStore {
         this.canEncrypt = false;
         this.saving = Promise.resolve();
         this.pendingSaves = 0;
+        // Called with (providerId, accountKey) when a cloud no longer takes a sign-in, see dropLost.
+        this.onLost = null;
+        this.lost = new Set();         // keys dropped that way since the start, until a new sign-in
     }
 
     load() {
@@ -110,6 +113,7 @@ class TokenStore {
     write(providerId, accountKey = '', token) {
         const key = this._key(providerId, accountKey);
         this.tokens.set(key, parseObject(JSON.stringify(token)));
+        this.lost.delete(key);
         this._save(key);
     }
 
@@ -118,6 +122,28 @@ class TokenStore {
         fs.rmSync(this._file(key), { force: true }); // first: if this fails, nothing has changed
         this._changed(key); // a save still running for this key must not bring the file back
         this.tokens.delete(key);
+        this.lost.delete(key);
+    }
+
+    // The cloud no longer takes this sign-in (revoked, expired, password changed): the token is
+    // forgotten as with a disconnect, and onLost hears of it, so that the page shows the disk as
+    // not connected at once instead of when it next asks (CL-117).
+    dropLost(providerId, accountKey = '') {
+        const had = this.exists(providerId, accountKey);
+        this.delete(providerId, accountKey);
+        if (!had) return;
+        this.lost.add(this._key(providerId, accountKey));
+        if (typeof this.onLost !== 'function') return;
+        try {
+            this.onLost(providerId, String(accountKey || ''));
+        } catch (err) {
+            console.warn('[tokens] onLost failed:', err && err.message);
+        }
+    }
+
+    // Whether the last token of this account was dropped by dropLost (not by a disconnect).
+    wasLost(providerId, accountKey = '') {
+        return this.lost.has(this._key(providerId, accountKey));
     }
 
     exists(providerId, accountKey = '') {

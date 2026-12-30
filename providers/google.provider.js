@@ -281,11 +281,12 @@ class GoogleProvider extends CloudProvider {
     }
 
     _handleAuthError(err) {
-        // Якщо токен застарів/відкликано — видаляємо і кидаємо зрозумілу помилку
+        // The sign-in expired or was revoked: the disk is not connected any more, and the page
+        // hears of it through the token store (CL-117).
         if (isInvalidGrant(err)) {
             console.warn('[GoogleProvider] Token expired or revoked, clearing stored token');
-            this.tokenStore.delete(this.id, this.accountKey);
             this._api = null;
+            this.tokenStore.dropLost(this.id, this.accountKey);
             const newErr = new Error('Session expired. Please reconnect Google Drive.');
             newErr.code = 'NOT_CONNECTED';
             throw newErr;
@@ -838,6 +839,8 @@ class GoogleProvider extends CloudProvider {
     async status() {
         return {
             connected: this.tokenStore.exists(this.id, this.accountKey),
+            // the cloud dropped its sign-in since the start (CL-117)
+            signInLost: this.tokenStore.wasLost(this.id, this.accountKey),
             providerId: this.id,
             accountKey: this.accountKey
         };

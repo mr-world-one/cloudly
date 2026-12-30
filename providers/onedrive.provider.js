@@ -246,7 +246,7 @@ class OneDriveProvider extends CloudProvider {
             try { code = JSON.parse(text).error; } catch { /* not JSON */ }
             if (code === 'invalid_grant') {
                 this._authEpoch++;
-                this.tokenStore.delete(this.id, this.accountKey);
+                this.tokenStore.dropLost(this.id, this.accountKey); // the page hears of it (CL-117)
                 const err = new Error('Session expired. Please reconnect OneDrive.');
                 err.code = 'NOT_CONNECTED';
                 throw err;
@@ -711,7 +711,12 @@ class OneDriveProvider extends CloudProvider {
     }
 
     async status() {
-        return { connected: this.tokenStore.exists(this.id, this.accountKey), providerId: this.id, accountKey: this.accountKey };
+        return {
+            connected: this.tokenStore.exists(this.id, this.accountKey),
+            signInLost: this.tokenStore.wasLost(this.id, this.accountKey), // CL-117
+            providerId: this.id,
+            accountKey: this.accountKey
+        };
     }
 
     async startAuth() {

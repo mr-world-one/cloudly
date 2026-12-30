@@ -27,6 +27,11 @@ if (!app.isPackaged) dotenv.config();
 // The disk list survives restarts (CL-006); disk adapters share one token store, encrypted
 // by the OS (CL-011).
 const tokenStore = new TokenStore(path.join(app.getPath('userData'), 'tokens'), safeStorage);
+// A cloud dropped a sign-in (expired, revoked): the page redraws that disk as not connected
+// right away, as after a disconnect (CL-117). The account key of a token is its disk id.
+tokenStore.onLost = (providerId, diskId) => {
+    if (diskId && win && !win.isDestroyed()) win.webContents.send('auth-updated', { providerId: diskId });
+};
 const vfs = new VirtualFS({
     diskStorePath: path.join(app.getPath('userData'), 'disks.json'),
     leftoverStorePath: path.join(app.getPath('userData'), 'leftovers.json'),

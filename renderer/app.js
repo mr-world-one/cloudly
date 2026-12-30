@@ -1450,6 +1450,7 @@ document.addEventListener('DOMContentLoaded', () => {
             const badge = document.createElement('span');
             badge.className = 'status-badge ' + (stat && stat.connected ? 'ok' : 'warn');
             badge.textContent = stat && stat.connected ? t('connected') : t('notConnected');
+            if (stat && stat.signInLost) badge.title = t('signInLost'); // why it is no longer connected (CL-117)
             badge.style.pointerEvents = 'none';
             actions.appendChild(badge);
 
@@ -1650,7 +1651,9 @@ document.addEventListener('DOMContentLoaded', () => {
         try {
             await loadDrives();
             const st = await window.api.providerStatus(providerId);
-            if (!st || !st.connected) return; // a disconnect: the button that made it reports it
+            // A disconnect, or a sign-in the cloud dropped (CL-117): the tree shows it now; the
+            // button that disconnected reports it, the next open of the disk explains it.
+            if (!st || !st.connected) return;
             const shown = state.diskId === ALL_DRIVES_ID ? (state.allCtx.activeDiskId || ALL_DRIVES_ID) : state.diskId;
             if (shown === providerId || shown === ALL_DRIVES_ID) await loadFolder();
             setStatus(`${t('authCompleted')}: ${state.diskNames[providerId] || providerId}`);
