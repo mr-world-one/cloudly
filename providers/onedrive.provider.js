@@ -450,6 +450,8 @@ class OneDriveProvider extends CloudProvider {
         if (!Number.isSafeInteger(size) || size < 0) {
             throw new Error('OneDrive uploadStream requires the size in bytes');
         }
+        // Every way up reports the bytes sent, from the start: the caller counts nothing else (CL-109).
+        if (typeof onProgress === 'function') onProgress(0);
         const accessToken = await this._getAccessToken();
         const net = { signal, stallTimeoutMs, answerTimeoutMs: 2 * stallTimeoutMs, onRetry, onProgress };
 
@@ -472,7 +474,8 @@ class OneDriveProvider extends CloudProvider {
                 },
                 body: buf,
                 makes: true,
-                ...net
+                ...net,
+                onSent: typeof onProgress === 'function' ? onProgress : undefined // as it goes out (CL-109)
             });
             if (!resp.ok) throw await graphUploadError('upload', resp);
             return uploadedItem(await resp.json(), size, this.id);

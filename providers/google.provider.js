@@ -73,8 +73,10 @@ async function driveUploadError(op, resp) {
 // size: a source that gives more or fewer bytes (the local file changed while it was read)
 // fails the upload with UPLOAD_SIZE_MISMATCH before the body ends, so Drive makes no file; it
 // would otherwise store whatever came, and a distributed part too short to restore (CL-082).
-async function* watchedSlices(stream, watchdog, size, onEnd) {
+// onTaken(bytes): the bytes the request has taken so far, as it asks for the next slice (CL-109).
+async function* watchedSlices(stream, watchdog, size, onEnd, onTaken) {
     let got = 0;
+    let taken = 0;
     try {
         for await (const chunk of stream) {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -82,7 +84,10 @@ async function* watchedSlices(stream, watchdog, size, onEnd) {
             if (got > size) throw uploadSizeMismatch(got, size);
             for (let i = 0; i < buf.length; i += SLICE_BYTES) {
                 watchdog.touch();
-                yield buf.subarray(i, i + SLICE_BYTES);
+                const slice = buf.subarray(i, i + SLICE_BYTES);
+                yield slice;
+                taken += slice.length;
+                if (onTaken) onTaken(taken);
             }
         }
         if (got !== size) throw uploadSizeMismatch(got, size);
@@ -503,6 +508,8 @@ class GoogleProvider extends CloudProvider {
         }
         this._ensureConnected();
         if (signal && signal.aborted) throw signal.reason;
+        // Every way up reports the bytes sent, from the start: the caller counts nothing else (CL-109).
+        if (typeof onProgress === 'function') onProgress(0);
         if (size > RESUMABLE_FROM_BYTES) return this._uploadResumable({ folderId, name, mimeType, stream, size, signal, stallTimeoutMs, onRetry, onProgress });
 
         const watchdog = createTransferWatchdog({ stallTimeoutMs, label: 'upload' });
@@ -519,7 +526,7 @@ class GoogleProvider extends CloudProvider {
             if (!(stallTimeoutMs > 0)) return;
             watchdog.disarm();
             answerTimer = setTimeout(() => watchdog.abort(transferStalled('no answer', 2 * stallTimeoutMs)), 2 * stallTimeoutMs);
-        }), { objectMode: false, highWaterMark: 0 }));
+        }, typeof onProgress === 'function' ? onProgress : null), { objectMode: false, highWaterMark: 0 }));
         watchdog.arm();
 
         try {
