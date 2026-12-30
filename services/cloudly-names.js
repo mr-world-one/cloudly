@@ -18,6 +18,10 @@ const crypto = require('crypto');
 const TAG_LENGTH = 12; // 48 bits: only same-name files on the same disk need to differ
 const PART_MARKER = '.cloudly.part-';
 const MANIFEST_RE = /\.cloudly(?:-[0-9a-f]{12})?\.manifest\.json$/i;
+// The whole end of a part name, as partName and replicaName make it and as they made it
+// before CL-005 (no tag): a user file that only has the marker somewhere in its name, like
+// "notes.cloudly.part-1.txt", is not ours (CL-040).
+const PART_RE = /\.cloudly\.part-\d{5,}(?:-[0-9a-f]{12})?(?:\.replica)?$/;
 
 // Hashing makes the tag independent of the objectId format (old manifests may hold
 // a timestamp-based id whose first characters are the same for files uploaded together).
@@ -48,10 +52,10 @@ function isManifestName(fileName) {
     return MANIFEST_RE.test(String(fileName || ''));
 }
 
-// Every part and replica name, old and new, contains the part marker. A user file that
-// merely ends with ".replica" is not ours and stays visible.
+// Every part and replica name, old and new, ends like PART_RE. A user file that merely ends
+// with ".replica", or has the marker elsewhere in its name, is not ours and stays visible.
 function isPartName(fileName) {
-    return String(fileName || '').includes(PART_MARKER);
+    return PART_RE.test(String(fileName || ''));
 }
 
 function isInternalName(fileName) {
