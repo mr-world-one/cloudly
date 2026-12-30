@@ -24,7 +24,9 @@ class VirtualFS {
     //   list lives in memory only. tokenStore: the TokenStore the disk adapters share; it is
     //   also used to find disks whose account has a saved token. leftoverStorePath: where
     //   unfinished distributed uploads are kept (CL-085); without it, in memory only.
-    constructor({ diskStorePath = null, tokenStore = null, leftoverStorePath = null } = {}) {
+    //   namedDiskIds: the ids of disks the user gave a name to; without a saved list they come
+    //   back too (CL-118).
+    constructor({ diskStorePath = null, tokenStore = null, leftoverStorePath = null, namedDiskIds = [] } = {}) {
         this.providers = [
             { id: 'google', name: 'Google Drive' },
             { id: 'onedrive', name: 'OneDrive' }
@@ -57,11 +59,13 @@ class VirtualFS {
         this.tokenStore = tokenStore;
         this.diskStore = diskStorePath ? new DiskStore(diskStorePath) : null;
         this.diskStoreProblem = null;
+        this._namedDiskIds = Array.isArray(namedDiskIds) ? namedDiskIds : [];
+        this._listRestored = false; // built without disks.json: saveRestoredList writes it (CL-118)
         this._restoreDisks();
     }
 
-    // Nothing is written here: the list is saved only when it changes. (A second app
-    // instance builds a VirtualFS before it learns that it has to quit.)
+    // Nothing is written here: a second app instance builds a VirtualFS before it learns that it
+    // has to quit. A list rebuilt without disks.json is written by saveRestoredList.
     _restoreDisks() {
         const providerIds = this.providers.map(p => p.id);
 
@@ -81,11 +85,22 @@ class VirtualFS {
         // (Removing a disk deletes its token first, so removed disks do not come back.)
         const disks = saved ? [...saved.disks] : [];
         const known = new Set(disks.map(d => d.id));
-        for (const d of this._diskIdsWithTokens(providerIds)) {
-            if (!known.has(d.id)) {
-                disks.push(d);
-                known.add(d.id);
+        const add = (d) => {
+            if (known.has(d.id)) return;
+            disks.push(d);
+            known.add(d.id);
+        };
+        for (const d of this._diskIdsWithTokens(providerIds)) add(d);
+        if (!saved) {
+            // No list (an install from before CL-006): a disk the user named was a disk even if
+            // its sign-in is gone; with tokens alone it would vanish once a cloud drops one
+            // (CL-118). With a list, the list decides: a name may outlive a removed disk.
+            for (const id of this._namedDiskIds) {
+                const p = parseDiskId(id, providerIds);
+                if (p) add({ id: `${p.provider}-${p.index}`, provider: p.provider });
             }
+            const order = (d) => [providerIds.indexOf(d.provider), parseDiskId(d.id, providerIds).index];
+            disks.sort((a, b) => order(a)[0] - order(b)[0] || order(a)[1] - order(b)[1]);
         }
 
         const counters = {};
@@ -97,10 +112,27 @@ class VirtualFS {
 
         for (const d of disks) this._attachDisk(d.provider, d.id);
 
-        // Very first launch: start with one Google disk (saved once the list changes).
+        // Very first launch: start with one Google disk.
         if (!saved && disks.length === 0) {
             this._counters.google = 1;
             this._attachDisk('google', 'google-1');
+        }
+        // A list file that is there but unusable is not overwritten here (CL-065).
+        this._listRestored = !!this.diskStore && !saved && !this.diskStoreProblem;
+    }
+
+    // Writes the list rebuilt at start without disks.json, once this instance knows it is the
+    // only one (CL-118). Until then the list existed only as token files: a disk whose sign-in a
+    // cloud dropped was gone on the next start, and its id could be handed out again.
+    saveRestoredList() {
+        if (!this._listRestored) return false;
+        this._listRestored = false;
+        try {
+            this._saveDisks(this.disks, this._counters);
+            return true;
+        } catch (e) {
+            console.warn('[disks] the disk list was not saved:', e && e.message);
+            return false;
         }
     }
 

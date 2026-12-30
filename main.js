@@ -27,6 +27,8 @@ if (!app.isPackaged) dotenv.config();
 // The disk list survives restarts (CL-006); disk adapters share one token store, encrypted
 // by the OS (CL-011).
 const tokenStore = new TokenStore(path.join(app.getPath('userData'), 'tokens'), safeStorage);
+// Here, not with the other alias code below: the disk list reads it at start (CL-118).
+const diskAliasesPath = path.join(app.getPath('userData'), 'disk-aliases.json');
 // A cloud dropped a sign-in (expired, revoked): the page redraws that disk as not connected
 // right away, as after a disconnect (CL-117). The account key of a token is its disk id.
 tokenStore.onLost = (providerId, diskId) => {
@@ -35,7 +37,8 @@ tokenStore.onLost = (providerId, diskId) => {
 const vfs = new VirtualFS({
     diskStorePath: path.join(app.getPath('userData'), 'disks.json'),
     leftoverStorePath: path.join(app.getPath('userData'), 'leftovers.json'),
-    tokenStore
+    tokenStore,
+    namedDiskIds: Object.keys(readDiskAliases())
 });
 
 let win;
@@ -575,6 +578,8 @@ app.whenReady().then(async () => {
         console.log('[paths] userData =', app.getPath('userData'));
     } catch { /* ignore */ }
 
+    // The only instance: a disk list rebuilt without disks.json is written now (CL-118).
+    vfs.saveRestoredList();
     // The page asks for disk states as soon as it loads: decrypt the tokens first (CL-011).
     await tokenStore.load();
     // No OAuth server here: it runs only while a sign-in is pending (CL-010).
@@ -1733,8 +1738,7 @@ ipc.handle('upload-local-paths', {
     }
 });
 
-// === Disk aliases (persisted in userData) ===
-const diskAliasesPath = path.join(app.getPath('userData'), 'disk-aliases.json');
+// === Disk aliases (persisted in userData, diskAliasesPath at the top) ===
 
 function readDiskAliases() {
     try {
