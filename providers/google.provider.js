@@ -358,7 +358,9 @@ class GoogleProvider extends CloudProvider {
         }
     }
 
-    async download(fileId) {
+    // maxBytes: a caller that takes only so much (a manifest, CL-078) is refused a bigger file
+    // (FILE_TOO_BIG) before its content comes.
+    async download(fileId, { maxBytes } = {}) {
         this._ensureConfigured();
         this._ensureConnected();
 
@@ -368,11 +370,15 @@ class GoogleProvider extends CloudProvider {
             // Get metadata first to decide between download vs export
             const metaRes = await drive.files.get({
                 fileId,
-                fields: 'id,name,mimeType'
+                fields: 'id,name,mimeType,size'
             }, this._meta());
 
             const name = metaRes.data.name;
             const mimeType = metaRes.data.mimeType || 'application/octet-stream';
+            const size = Number(metaRes.data.size);
+            if (maxBytes && Number.isFinite(size) && size > maxBytes) {
+                throw Object.assign(new Error(`FILE_TOO_BIG: ${size} bytes, more than ${maxBytes}`), { code: 'FILE_TOO_BIG' });
+            }
 
             // Google Docs Editors files are not downloadable with alt=media; must export
             if (mimeType && mimeType.startsWith('application/vnd.google-apps.')) {

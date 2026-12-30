@@ -148,6 +148,10 @@ document.addEventListener('DOMContentLoaded', () => {
         if (msg.includes('TRANSFER_STALLED') && !msg.includes('CHUNK_MISSING')) return t('connectionLost');
         // the local file changed while it was being uploaded (CL-082)
         if (msg.includes('UPLOAD_SIZE_MISMATCH') || msg.includes('UPLOAD_FILE_CHANGED')) return t('fileChangedDuringUpload');
+        // a name Cloudly gives the parts and manifests of distributed files (CL-058, CL-078)
+        if (msg.includes('NAME_RESERVED')) return t('nameReserved');
+        // a file named like a manifest that is not one (CL-078)
+        if (msg.includes('NOT_A_CLOUDLY_MANIFEST')) return t('notAManifest');
         // the file chosen to be overwritten is held by another program or read-only (CL-056)
         const busy = /SAVE_TARGET_BUSY: (.+) \([A-Z]+\)$/.exec(msg);
         if (busy) return t('cannotReplaceFile', busy[1]);
@@ -2023,7 +2027,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Why a dropped file was not uploaded, from the code main sends (CL-019).
     function dropErrorText(code) {
-        const known = { EBUSY: 'dropBusy', EACCES: 'dropNoAccess', EPERM: 'dropNoAccess', ENOENT: 'dropGone', LINK_SKIPPED: 'dropLink', NOT_A_FILE: 'dropNotAFile' };
+        const known = { EBUSY: 'dropBusy', EACCES: 'dropNoAccess', EPERM: 'dropNoAccess', ENOENT: 'dropGone', LINK_SKIPPED: 'dropLink', NOT_A_FILE: 'dropNotAFile', NAME_RESERVED: 'dropNameReserved' };
         return known[code] ? t(known[code]) : friendlyError({ message: String(code) });
     }
 

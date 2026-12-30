@@ -5,6 +5,11 @@ const crypto = require('crypto');
 const fs = require('fs');
 const { toNodeReadable, createTransferWatchdog, DEFAULT_STALL_TIMEOUT_MS } = require('./stream-utils.js');
 const names = require('./cloudly-names.js');
+
+// The largest manifest that is read (CL-078). A part takes up to ~650 bytes of it (two copies,
+// a long name), so 128 MiB holds a file of 5 TB (the most Drive takes) in parts of 32 MiB; a
+// bigger file named like a manifest is not one, and is not downloaded to find that out.
+const MANIFEST_MAX_BYTES = 128 * 1024 * 1024;
 const { DiskStore, parseDiskId } = require('./disk-store.js');
 const { assertItemId } = require('./ids.js');
 const { uploadSizeMismatch } = require('./upload-request.js');
@@ -302,11 +307,12 @@ class VirtualFS {
         return out;
     }
 
-    async download(disk, fileId) {
+    // opts: { maxBytes } (see the providers' download)
+    async download(disk, fileId, opts) {
         if (!disk) throw new Error('Missing disk');
         assertItemId(fileId, 'file id');
         const adapter = this._adapterFor(disk, 'download', 'Download');
-        return await adapter.download(fileId);
+        return opts ? await adapter.download(fileId, opts) : await adapter.download(fileId);
     }
 
     // { name, mimeType, size } of what downloadStream gives for the file, without its content.
@@ -950,11 +956,27 @@ class VirtualFS {
 
     // displayName: the name the user sees, from the manifest's file name. `filename` inside is
     // the name at upload; a rename does not touch the contents (CL-058).
+    // A file bigger than MANIFEST_MAX_BYTES is not read: a file named like a manifest is not
+    // necessarily one (CL-078).
     async loadManifestByFileId(disk, fileId) {
-        const dl = await this.download(disk, fileId);
-        const json = JSON.parse(Buffer.from(dl.base64, 'base64').toString('utf8'));
+        const notOne = (why) => Object.assign(new Error(`NOT_A_CLOUDLY_MANIFEST: ${why}`), { code: 'NOT_A_CLOUDLY_MANIFEST' });
+        let dl;
+        try {
+            dl = await this.download(disk, fileId, { maxBytes: MANIFEST_MAX_BYTES });
+        } catch (e) {
+            if (e && e.code === 'FILE_TOO_BIG') throw notOne(e.message);
+            throw e;
+        }
+        const body = Buffer.from(dl.base64, 'base64');
+        if (body.length > MANIFEST_MAX_BYTES) throw notOne(`${body.length} bytes`);
+        let json;
+        try {
+            json = JSON.parse(body.toString('utf8'));
+        } catch {
+            throw notOne('not JSON');
+        }
         if (!json || json.schema !== 'cloudly.distributed.v1') {
-            throw new Error('NOT_A_CLOUDLY_MANIFEST');
+            throw notOne('another schema');
         }
         json.displayName = names.isManifestName(dl.name) ? names.displayNameFromManifestName(dl.name) : json.filename;
         return json;

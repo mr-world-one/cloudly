@@ -361,16 +361,21 @@ class OneDriveProvider extends CloudProvider {
         };
     }
 
-    async download(fileId) {
+    // maxBytes: a caller that takes only so much (a manifest, CL-078) is refused a bigger file
+    // (FILE_TOO_BIG) before its content comes.
+    async download(fileId, { maxBytes } = {}) {
         this._ensureConfigured();
 
-        const metaUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}?$select=id,name,file`;
+        const metaUrl = `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(fileId)}?$select=id,name,file,size`;
         const metaResp = await this._graph(metaUrl);
         if (!metaResp.ok) {
             const text = await metaResp.text();
             throw new Error(`Graph metadata failed: ${metaResp.status} ${text}`);
         }
         const meta = await metaResp.json();
+        if (maxBytes && Number.isFinite(meta.size) && meta.size > maxBytes) {
+            throw Object.assign(new Error(`FILE_TOO_BIG: ${meta.size} bytes, more than ${maxBytes}`), { code: 'FILE_TOO_BIG' });
+        }
         const name = meta.name || 'download.bin';
         const mimeType = meta.file && meta.file.mimeType ? meta.file.mimeType : 'application/octet-stream';
 

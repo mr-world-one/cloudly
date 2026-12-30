@@ -1231,9 +1231,10 @@ ipc.handle('upload-file-dialog', {
             rememberUploadDir(filePath);
         }
 
+        const name = path.basename(filePath);
+        if (cloudlyNames.isInternalName(name)) throw reservedName(name);
         const stat = fs.statSync(filePath);
         const size = stat.size;
-        const name = path.basename(filePath);
         const mimeType = mime.lookup(name) || 'application/octet-stream';
 
         if (!forceDistributed) {
@@ -1571,10 +1572,21 @@ function dropErrorText(e) {
     return e && e.syscall && e.code ? e.code : String((e && e.message) || e);
 }
 
+// A local file or folder named like a part or manifest of a distributed file is not uploaded
+// (CL-078): in the cloud it would be hidden, or shown as a distributed file that does not open.
+// Renaming an item to such a name is refused the same way (CL-058).
+function reservedName(name) {
+    return Object.assign(new Error(`NAME_RESERVED: "${name}" is named like a part or manifest of a distributed file`), { code: 'NAME_RESERVED' });
+}
+
 // batch: { disk, jobId, free, refused, uploaded, failed: [{ name, error }], offers }
 async function uploadDroppedEntry(batch, folderId, localPath, shownParent) {
     const name = path.basename(localPath);
     const shown = shownParent ? `${shownParent}/${name}` : name;
+    if (cloudlyNames.isInternalName(name)) {
+        batch.failed.push({ name: shown, error: 'NAME_RESERVED' });
+        return;
+    }
     let stat;
     try {
         stat = shownParent ? fs.lstatSync(localPath) : fs.statSync(localPath);
