@@ -469,7 +469,10 @@ class VirtualFS {
     // onRetry({ part, waitMs, diskId }): a part (or, with part null, a manifest copy) failed and is
     // tried again on diskId in waitMs; once more with waitMs 0 when that try starts after a pause
     // (CL-081).
-    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, targetFolderId = 'root', replicationFactor, fullDisks = [], signal, onRetry }) {
+    // onProgress({ sent, total, part }): bytes of the parts' copies sent so far, as they go out, of
+    // total (size x copies); part: the part on its way, from 1 (CL-102). A copy tried again
+    // counts from its start again.
+    async uploadDistributed({ disks, name, mimeType, size, createChunkStream, placementPlan, targetDiskId, targetFolderId = 'root', replicationFactor, fullDisks = [], signal, onRetry, onProgress }) {
         assertItemId(targetFolderId, 'folder id');
 
         const R = (typeof replicationFactor === 'number' && replicationFactor >= 1) ? Math.min(replicationFactor, 2) : 2;
@@ -594,6 +597,10 @@ class VirtualFS {
         // failed one replaces what that one may have made although its answer was lost: the name
         // is this upload's own. (Google keeps both; the clean-up removes the one not used.)
         let retried = false;
+        let sentDone = 0; // bytes of the part copies that are up
+        const tellSent = (part, inFlight) => {
+            if (typeof onProgress === 'function') onProgress({ sent: sentDone + inFlight, total: size * R, part });
+        };
         const putRetrying = async ({ diskId, folderId, itemName, body, mimeType, part, nextDisk }) => {
             let disk = diskId;
             let failsHere = 0;
@@ -603,7 +610,9 @@ class VirtualFS {
                         folderId, name: itemName, mimeType, size: body.length, stream: Readable.from(body), signal,
                         conflictBehavior: attempt === 0 ? 'fail' : 'replace',
                         // the provider's own tries within this one (CL-080)
-                        onRetry: typeof onRetry === 'function' ? ({ waitMs }) => onRetry({ part, waitMs, diskId: disk }) : undefined
+                        onRetry: typeof onRetry === 'function' ? ({ waitMs }) => onRetry({ part, waitMs, diskId: disk }) : undefined,
+                        // a part's bytes as they go out; a manifest copy is not counted (CL-102)
+                        onProgress: part !== null ? (n) => tellSent(part, n) : undefined
                     });
                     return { diskId: disk, up };
                 } catch (e) {
@@ -699,6 +708,8 @@ class VirtualFS {
                         nextDisk: (e, disk, failsHere) => movePart(e, disk, failsHere, partSize, others)
                     });
                     createdFiles.push({ diskId: placed.diskId, fileId: placed.up.id, size: partSize });
+                    sentDone += partSize;
+                    tellSent(idx + 1, 0);
                     replicas.push({ diskId: placed.diskId, providerFileId: placed.up.id, name: placed.up.name });
                 }
                 chunks.push({ idx, start, end, size: partSize, sha256, replicas });

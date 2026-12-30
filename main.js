@@ -152,6 +152,18 @@ function cancelJob(id) {
 function finishJob(jobId) {
     jobs.delete(jobId);
     lastProgressAt.delete(jobId);
+    dropHeldProgress(jobId);
+}
+
+// The last byte progress of a job held back by the throttle, sent once the interval is over:
+// the bar would otherwise show the first value of a burst until the next event (CL-102).
+const heldProgress = new Map(); // jobId -> { payload, timer }
+
+function dropHeldProgress(jobId) {
+    const held = heldProgress.get(jobId);
+    if (!held) return;
+    clearTimeout(held.timer);
+    heldProgress.delete(jobId);
 }
 
 function sendProgress(payload) {
@@ -162,9 +174,23 @@ function sendProgress(payload) {
     if (jobId && payload && payload.done === false && typeof payload.transferred === 'number') {
         const now = Date.now();
         const last = lastProgressAt.get(jobId);
-        if (last && now - last.at < PROGRESS_MIN_INTERVAL_MS && last.label === payload.label) return;
+        if (last && now - last.at < PROGRESS_MIN_INTERVAL_MS && last.label === payload.label) {
+            const held = heldProgress.get(jobId);
+            if (held) held.payload = payload;
+            else {
+                const timer = setTimeout(() => {
+                    const h = heldProgress.get(jobId);
+                    heldProgress.delete(jobId);
+                    if (h && jobs.has(jobId)) sendProgress(h.payload);
+                }, PROGRESS_MIN_INTERVAL_MS - (now - last.at));
+                heldProgress.set(jobId, { payload, timer });
+            }
+            return;
+        }
         lastProgressAt.set(jobId, { at: now, label: payload.label });
     }
+    // anything that goes replaces what was held back: it is newer
+    if (jobId) dropHeldProgress(jobId);
 
     win.webContents.send('transfer-progress', payload);
 }
@@ -1321,9 +1347,9 @@ ipc.handle('upload-file-dialog', {
         const allDisks = vfs.listDisks().map(d => d.id);
         const fullDisks = pick && pick.refused ? [disk] : [];
 
-        let uploadedBytesLogical = 0;
-        const chunkSize = 32 * 1024 * 1024;
-        const totalChunks = Math.ceil(size / chunkSize);
+        // The bar: the share of the parts' copies sent so far, in bytes of the file (CL-102).
+        let shownBytes = 0;
+        const totalChunks = Math.ceil(size / (32 * 1024 * 1024)); // parts are 32 MiB unless a disk is nearly full
 
         const createChunkStream = (start, end) => fs.createReadStream(filePath, { start, end });
 
@@ -1343,50 +1369,22 @@ ipc.handle('upload-file-dialog', {
             onRetry: ({ waitMs }) => sendProgress({
                 jobId,
                 label: waitMs > 0 ? `I18N:transfer.retrying/${Math.ceil(waitMs / 1000)}/${name}` : `I18N:transfer.retryingNow/${name}`,
-                transferred: uploadedBytesLogical,
+                transferred: shownBytes,
                 total: size,
                 done: false
             }),
-            createChunkStream: (start, end) => {
-                const chunkIdx = Math.floor(start / chunkSize);
-                const hash = crypto.createHash('sha256');
-
-                const prog = new Transform({
-                    transform(chunk, _enc, cb) {
-                        const j = jobs.get(jobId);
-                        if (j && j.canceled) {
-                            cb(new Error('CANCELED'));
-                            return;
-                        }
-
-                        hash.update(chunk);
-                        uploadedBytesLogical += chunk.length;
-
-                        sendProgress({
-                            jobId,
-                            label: `I18N:transfer.uploadingPart/${chunkIdx + 1}/${totalChunks}/${name}`,
-                            transferred: uploadedBytesLogical,
-                            total: size,
-                            done: false
-                        });
-
-                        cb(null, chunk);
-                    },
-                    flush(cb) {
-                        try {
-                            this._cloudlySha256 = hash.digest('hex');
-                        } catch {
-                            // ignore
-                        }
-                        cb();
-                    }
+            onProgress: ({ sent, total, part }) => {
+                shownBytes = Math.round(size * (sent / total));
+                sendProgress({
+                    jobId,
+                    label: `I18N:transfer.uploadingPart/${part}/${Math.max(totalChunks, part)}/${name}`,
+                    transferred: shownBytes,
+                    total: size,
+                    done: false
                 });
-
-                // Every part checks that the file is still as it was chosen (CL-089).
-                const s = chainStreams(createChunkStream(start, end), unchangedSince(filePath, stat), prog);
-                s._cloudlySha256Stream = prog;
-                return s;
-            }
+            },
+            // Every part checks that the file is still as it was chosen (CL-089).
+            createChunkStream: (start, end) => chainStreams(createChunkStream(start, end), unchangedSince(filePath, stat))
         }).finally(() => cancelWatch.dispose());
 
         // Verify distributed result: must have chunks and at least one manifest replica
